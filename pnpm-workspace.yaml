@@ -2,6 +2,7 @@ packages:
   - "."
 nodeLinker: hoisted
 allowBuilds:
+  better-sqlite3-multiple-ciphers: true
   electron: true
   electron-winstaller: false
   esbuild: true

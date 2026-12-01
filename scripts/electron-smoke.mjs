@@ -33,6 +33,17 @@ function runSmokeBinary(executablePath, args) {
   return result.stdout.trim();
 }
 
+function assertSmokePayload(line, context) {
+  assert.ok(line, `Expected JSON smoke payload from ${context}`);
+  const json = JSON.parse(line);
+  assert.equal(json.ok, true);
+  assert.equal(json.protocolVersion, "2.0");
+  assert.equal(json.safeStorageChecked, true);
+  assert.equal(json.sqliteEncryptedOk, true);
+  assert.equal(json.sqliteWrongKeyRejected, true);
+  return json;
+}
+
 // 1. Verify Electron binary version
 const versionRes = spawnSync(electronPath, ["--version"], {
   cwd: root,
@@ -51,10 +62,7 @@ const devLine = devStdout
   .split(/\r?\n/)
   .map((l) => l.trim())
   .find((l) => l.startsWith("{"));
-assert.ok(devLine, `Expected JSON smoke payload from ${entryPath}, got:\n${devStdout}`);
-const devJson = JSON.parse(devLine);
-assert.equal(devJson.ok, true);
-assert.equal(devJson.protocolVersion, "2.0");
+assertSmokePayload(devLine, entryPath);
 console.log(`Electron dist smoke passed: ${devLine}`);
 
 // 3. Verify unpacked electron-builder binary in release-smoke/
@@ -77,9 +85,6 @@ if (fs.existsSync(releaseSmokeDir)) {
     .split(/\r?\n/)
     .map((l) => l.trim())
     .find((l) => l.startsWith("{"));
-  assert.ok(pkgLine, `Expected JSON smoke payload from packaged binary, got:\n${pkgStdout}`);
-  const pkgJson = JSON.parse(pkgLine);
-  assert.equal(pkgJson.ok, true);
-  assert.equal(pkgJson.protocolVersion, "2.0");
+  assertSmokePayload(pkgLine, packagedBinary);
   console.log(`Packaged Electron smoke passed (${path.relative(root, packagedBinary)}): ${pkgLine}`);
 }

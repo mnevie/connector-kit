@@ -1,0 +1,308 @@
+import { INGESTION_API_BASE_URL } from "@mnevie/ingestion-protocol";
+import type { SecretStore } from "../platform/types.js";
+import { OAuthAuthError } from "./errors.js";
+import {
+  DEFAULT_AUTH_BASE_URL,
+  refreshOAuthAccessToken,
+  startLoopbackOAuthSignIn,
+} from "./pkce-oauth.js";
+import type {
+  AuthLifecycleEvent,
+  StoredOAuthCredentials,
+  TokenProvider,
+  TokenProviderStatus,
+} from "./types.js";
+
+export const OAUTH_CREDENTIALS_SECRET_KEY = "oauth_credentials_v1";
+export const PERSONAL_TOKEN_SECRET_KEY = "personal_token_v1";
+
+export interface OAuthPkceTokenProviderConfig {
+  clientId: string;
+  clientVersion: string;
+  deviceKey: string;
+  deviceName?: string;
+  installationId?: string;
+  authBaseUrl?: string;
+  resourceUrl?: string;
+  scopes?: readonly string[];
+  secretStore: SecretStore;
+  secretKey?: string;
+  refreshSkewMs?: number;
+  timeoutMs?: number;
+  openBrowser?: (authorizeUrl: string) => Promise<void> | void;
+  fetchImpl?: typeof fetch;
+  now?: () => number;
+  onAuthEvent?: (event: AuthLifecycleEvent) => Promise<void> | void;
+  onWipeRequired?: (error: OAuthAuthError) => Promise<void> | void;
+}
+
+export class OAuthPkceTokenProvider implements TokenProvider {
+  readonly mode = "oauth_pkce" as const;
+  private readonly config: OAuthPkceTokenProviderConfig;
+  private readonly secretKey: string;
+  private readonly refreshSkewMs: number;
+  private readonly now: () => number;
+  private inFlightRefresh: Promise<string> | null = null;
+  private status: TokenProviderStatus = "signed_out";
+
+  constructor(config: OAuthPkceTokenProviderConfig) {
+    if (!config.clientId.trim()) {
+      throw new Error("OAuthPkceTokenProvider requires an explicit clientId.");
+    }
+    this.config = config;
+    this.secretKey = config.secretKey ?? OAUTH_CREDENTIALS_SECRET_KEY;
+    this.refreshSkewMs = config.refreshSkewMs ?? 60_000;
+    this.now = config.now ?? (() => Date.now());
+  }
+
+  private async loadStored(): Promise<StoredOAuthCredentials | null> {
+    const raw = await this.config.secretStore.getSecret(this.secretKey);
+    if (!raw) {
+      return null;
+    }
+    const parsed = JSON.parse(raw) as StoredOAuthCredentials;
+    if (!parsed.accessToken || !parsed.refreshToken) {
+      return null;
+    }
+    return parsed;
+  }
+
+  private async saveStored(creds: StoredOAuthCredentials): Promise<void> {
+    await this.config.secretStore.setSecret(this.secretKey, JSON.stringify(creds));
+  }
+
+  async signIn(): Promise<StoredOAuthCredentials> {
+    const tokenRes = await startLoopbackOAuthSignIn({
+      clientId: this.config.clientId,
+      clientVersion: this.config.clientVersion,
+      deviceKey: this.config.deviceKey,
+      deviceName: this.config.deviceName,
+      installationId: this.config.installationId,
+      authBaseUrl: this.config.authBaseUrl ?? DEFAULT_AUTH_BASE_URL,
+      resourceUrl: this.config.resourceUrl ?? INGESTION_API_BASE_URL,
+      scopes: this.config.scopes,
+      timeoutMs: this.config.timeoutMs,
+      openBrowser: this.config.openBrowser,
+      fetchImpl: this.config.fetchImpl,
+    });
+
+    const creds: StoredOAuthCredentials = {
+      accessToken: tokenRes.accessToken,
+      refreshToken: tokenRes.refreshToken,
+      expiresAtMs: this.now() + tokenRes.expiresInSec * 1000,
+      scope: tokenRes.scope,
+      tokenType: tokenRes.tokenType,
+      clientId: this.config.clientId,
+      resourceUrl: this.config.resourceUrl ?? INGESTION_API_BASE_URL,
+      deviceKey: this.config.deviceKey,
+      installationId: this.config.installationId,
+    };
+    await this.saveStored(creds);
+    this.status = "authenticated";
+    await this.config.onAuthEvent?.({ type: "authenticated" });
+    return creds;
+  }
+
+  async getStatus(): Promise<TokenProviderStatus> {
+    if (this.status !== "signed_out") {
+      return this.status;
+    }
+    const creds = await this.loadStored();
+    if (creds) {
+      this.status = "authenticated";
+    }
+    return this.status;
+  }
+
+  async getAccessToken(): Promise<string> {
+    const creds = await this.loadStored();
+    if (!creds) {
+      this.status = "signed_out";
+      throw new OAuthAuthError({
+        reason: "missing_credentials",
+        message: "Connector is not signed in.",
+      });
+    }
+    if (this.now() + this.refreshSkewMs < creds.expiresAtMs) {
+      this.status = "authenticated";
+      return creds.accessToken;
+    }
+    return await this.forceRefresh();
+  }
+
+  async forceRefresh(): Promise<string> {
+    if (this.inFlightRefresh) {
+      return await this.inFlightRefresh;
+    }
+
+    const refreshTask = (async () => {
+      const creds = await this.loadStored();
+      if (!creds) {
+        this.status = "signed_out";
+        throw new OAuthAuthError({
+          reason: "missing_credentials",
+          message: "No stored OAuth refresh token available.",
+        });
+      }
+
+      try {
+        const refreshed = await refreshOAuthAccessToken({
+          authBaseUrl: this.config.authBaseUrl ?? DEFAULT_AUTH_BASE_URL,
+          clientId: creds.clientId,
+          refreshToken: creds.refreshToken,
+          resourceUrl: creds.resourceUrl,
+          fetchImpl: this.config.fetchImpl,
+        });
+
+        const updated: StoredOAuthCredentials = {
+          ...creds,
+          accessToken: refreshed.accessToken,
+          refreshToken: refreshed.refreshToken,
+          expiresAtMs: this.now() + refreshed.expiresInSec * 1000,
+          scope: refreshed.scope,
+          tokenType: refreshed.tokenType,
+        };
+        await this.saveStored(updated);
+        this.status = "authenticated";
+        await this.config.onAuthEvent?.({ type: "refreshed" });
+        return updated.accessToken;
+      } catch (err) {
+        const authError =
+          err instanceof OAuthAuthError
+            ? err
+            : new OAuthAuthError({
+                reason: "requires_reconnect",
+                message: err instanceof Error ? err.message : String(err),
+                wipeRequired: false,
+                cause: err,
+              });
+
+        if (authError.wipeRequired) {
+          this.status = authError.takeover ? "takeover_displaced" : "revoked";
+          await this.config.onAuthEvent?.({
+            type: "wipe_required",
+            reason: authError.reason,
+            takeover: authError.takeover,
+          });
+          await this.config.onWipeRequired?.(authError);
+        } else {
+          this.status = "requires_reconnect";
+          await this.config.onAuthEvent?.({
+            type: "requires_reconnect",
+            reason: authError.reason,
+          });
+        }
+        throw authError;
+      }
+    })();
+
+    this.inFlightRefresh = refreshTask;
+    try {
+      return await refreshTask;
+    } finally {
+      this.inFlightRefresh = null;
+    }
+  }
+
+  async clearCredentials(): Promise<void> {
+    await this.config.secretStore.deleteSecret(this.secretKey);
+    this.status = "signed_out";
+    await this.config.onAuthEvent?.({ type: "signed_out" });
+  }
+}
+
+export interface PersonalTokenProviderConfig {
+  token?: string;
+  secretStore?: SecretStore;
+  secretKey?: string;
+  requireMneviePrefix?: boolean;
+}
+
+const PERSONAL_TOKEN_PREFIX = ["mnevie", "ing"].join("_") + "_";
+
+export class PersonalTokenProvider implements TokenProvider {
+  readonly mode = "personal_token" as const;
+  private readonly secretStore?: SecretStore;
+  private readonly secretKey: string;
+  private readonly requirePrefix: boolean;
+  private staticToken: string | null;
+
+  constructor(config: PersonalTokenProviderConfig) {
+    this.secretStore = config.secretStore;
+    this.secretKey = config.secretKey ?? PERSONAL_TOKEN_SECRET_KEY;
+    this.requirePrefix = config.requireMneviePrefix ?? true;
+    if (config.token !== undefined) {
+      this.validateToken(config.token);
+      this.staticToken = config.token.trim();
+    } else {
+      this.staticToken = null;
+    }
+  }
+
+  private validateToken(token: string): string {
+    const trimmed = token.trim();
+    if (!trimmed) {
+      throw new OAuthAuthError({
+        reason: "invalid_personal_token",
+        message: "Personal connector token cannot be empty.",
+      });
+    }
+    if (this.requirePrefix && !trimmed.startsWith(PERSONAL_TOKEN_PREFIX)) {
+      throw new OAuthAuthError({
+        reason: "invalid_personal_token",
+        message: `Personal connector token must begin with "${PERSONAL_TOKEN_PREFIX}".`,
+      });
+    }
+    return trimmed;
+  }
+
+  async setToken(token: string): Promise<void> {
+    const validated = this.validateToken(token);
+    if (this.secretStore) {
+      await this.secretStore.setSecret(this.secretKey, validated);
+    } else {
+      this.staticToken = validated;
+    }
+  }
+
+  async getAccessToken(): Promise<string> {
+    if (this.secretStore) {
+      const stored = await this.secretStore.getSecret(this.secretKey);
+      if (stored) {
+        return this.validateToken(stored);
+      }
+    }
+    if (this.staticToken) {
+      return this.staticToken;
+    }
+    throw new OAuthAuthError({
+      reason: "missing_credentials",
+      message: "No personal connector token configured.",
+    });
+  }
+
+  async forceRefresh(): Promise<string> {
+    throw new OAuthAuthError({
+      reason: "requires_reconnect",
+      message: "Personal connector tokens do not rotate; generate a new token in Mnevie Settings.",
+      wipeRequired: false,
+    });
+  }
+
+  async getStatus(): Promise<TokenProviderStatus> {
+    if (this.secretStore) {
+      const stored = await this.secretStore.getSecret(this.secretKey);
+      if (stored) {
+        return "authenticated";
+      }
+    }
+    return this.staticToken ? "authenticated" : "signed_out";
+  }
+
+  async clearCredentials(): Promise<void> {
+    this.staticToken = null;
+    if (this.secretStore) {
+      await this.secretStore.deleteSecret(this.secretKey);
+    }
+  }
+}

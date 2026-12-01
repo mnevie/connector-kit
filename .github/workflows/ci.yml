@@ -56,3 +56,11 @@ jobs:
         env:
           MNEVIE_ELECTRON_SMOKE: "1"
         run: pnpm run smoke:electron
+
+      - name: Re-verify Node tests after Electron packaging
+        run: pnpm run test
+
+      - name: Release packaging smoke (conditional signing)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: "false"
+        run: pnpm run package:release

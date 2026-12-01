@@ -1,0 +1,238 @@
+import crypto from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { INGESTION_SCOPES } from "@mnevie/ingestion-protocol";
+import {
+  OAuthAuthError,
+  OAuthPkceTokenProvider,
+  PersonalTokenProvider,
+  computeS256Challenge,
+  normalizeAuthBaseUrl,
+  startLoopbackOAuthSignIn,
+} from "../src/auth/index.js";
+import { createInMemorySecretStore, getPlatformKind } from "../src/platform/index.js";
+
+describe("Better Auth OAuth 2.1 PKCE + Personal Token providers", () => {
+  it("normalizes authBaseUrl with or without /api/auth", () => {
+    expect(normalizeAuthBaseUrl("https://mnevie.com")).toBe("https://mnevie.com/api/auth");
+    expect(normalizeAuthBaseUrl("https://mnevie.com/")).toBe("https://mnevie.com/api/auth");
+    expect(normalizeAuthBaseUrl("https://mnevie.com/api/auth")).toBe(
+      "https://mnevie.com/api/auth",
+    );
+    expect(normalizeAuthBaseUrl("https://mnevie.com/api/auth/")).toBe(
+      "https://mnevie.com/api/auth",
+    );
+  });
+
+  it("completes loopback PKCE S256 sign-in and sends connector enrollment fields", async () => {
+    let seenCodeChallenge = "";
+    let seenCodeVerifier = "";
+    let seenForm: Record<string, string> = {};
+
+    const tokens = await startLoopbackOAuthSignIn({
+      clientId: "mnevie-texting-connector",
+      clientVersion: "0.1.0",
+      deviceKey: "dev_mac_1",
+      deviceName: "Work MacBook",
+      installationId: "11111111-1111-4111-8111-111111111111",
+      authBaseUrl: "https://mnevie.com",
+      openBrowser: async (authUrl) => {
+        const parsed = new URL(authUrl);
+        expect(parsed.pathname).toBe("/api/auth/oauth2/authorize");
+        expect(parsed.searchParams.get("code_challenge_method")).toBe("S256");
+        expect(parsed.searchParams.get("resource")).toBe("https://ingest.mnevie.com/v1");
+        expect(parsed.searchParams.get("scope")).toContain("offline_access");
+        seenCodeChallenge = parsed.searchParams.get("code_challenge") ?? "";
+
+        const redirectUri = parsed.searchParams.get("redirect_uri")!;
+        const state = parsed.searchParams.get("state")!;
+        expect(redirectUri.startsWith("http://127.0.0.1:")).toBe(true);
+
+        const callbackRes = await fetch(
+          `${redirectUri}?code=auth_code_123&state=${encodeURIComponent(state)}`,
+        );
+        expect(callbackRes.status).toBe(200);
+      },
+      fetchImpl: async (input, init) => {
+        expect(String(input)).toBe("https://mnevie.com/api/auth/oauth2/token");
+        const params = new URLSearchParams(String(init?.body ?? ""));
+        seenForm = Object.fromEntries(params.entries());
+        seenCodeVerifier = params.get("code_verifier") ?? "";
+        return new Response(
+          JSON.stringify({
+            access_token: "jwt_access_1",
+            refresh_token: "rt_1",
+            expires_in: 3600,
+            token_type: "Bearer",
+            scope: [...INGESTION_SCOPES, "offline_access"].join(" "),
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    expect(tokens.accessToken).toBe("jwt_access_1");
+    expect(tokens.refreshToken).toBe("rt_1");
+    expect(computeS256Challenge(seenCodeVerifier)).toBe(seenCodeChallenge);
+    expect(seenForm.grant_type).toBe("authorization_code");
+    expect(seenForm.client_id).toBe("mnevie-texting-connector");
+    expect(seenForm.device_key).toBe("dev_mac_1");
+    expect(seenForm.device_name).toBe("Work MacBook");
+    expect(seenForm.platform).toBe(getPlatformKind());
+    expect(seenForm.client_version).toBe("0.1.0");
+    expect(seenForm.installation_id).toBe("11111111-1111-4111-8111-111111111111");
+  });
+
+  it("rejects OAuth callback with mismatched state", async () => {
+    await expect(
+      startLoopbackOAuthSignIn({
+        clientId: "mnevie-texting-connector",
+        clientVersion: "0.1.0",
+        deviceKey: "dev_1",
+        openBrowser: async (authUrl) => {
+          const parsed = new URL(authUrl);
+          const redirectUri = parsed.searchParams.get("redirect_uri")!;
+          const res = await fetch(`${redirectUri}?code=abc&state=wrong_state`);
+          expect(res.status).toBe(400);
+        },
+      }),
+    ).rejects.toMatchObject({ reason: "oauth_state_mismatch" });
+  });
+
+  it("serializes concurrent rotating refresh calls (single-flight) and maps revocation/takeover errors", async () => {
+    const secretStore = createInMemorySecretStore({
+      oauth_credentials_v1: JSON.stringify({
+        accessToken: "expired_1",
+        refreshToken: "rt_1",
+        expiresAtMs: 1_000,
+        scope: "ingest:events offline_access",
+        tokenType: "Bearer",
+        clientId: "mnevie-custom-client",
+        resourceUrl: "https://ingest.mnevie.com/v1",
+        deviceKey: "dev_1",
+      }),
+    });
+
+    let refreshCalls = 0;
+    const provider = new OAuthPkceTokenProvider({
+      clientId: "mnevie-custom-client",
+      clientVersion: "0.1.0",
+      deviceKey: "dev_1",
+      secretStore,
+      now: () => 2_000,
+      fetchImpl: async () => {
+        refreshCalls += 1;
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        return new Response(
+          JSON.stringify({
+            access_token: "access_2",
+            refresh_token: "rt_2",
+            expires_in: 3600,
+            token_type: "Bearer",
+            scope: "ingest:events offline_access",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    const results = await Promise.all([
+      provider.getAccessToken(),
+      provider.getAccessToken(),
+      provider.getAccessToken(),
+      provider.getAccessToken(),
+      provider.getAccessToken(),
+    ]);
+    expect(refreshCalls).toBe(1);
+    expect(results.every((t) => t === "access_2")).toBe(true);
+    const saved = JSON.parse((await secretStore.getSecret("oauth_credentials_v1"))!);
+    expect(saved.refreshToken).toBe("rt_2");
+
+    // Verify generic invalid_grant -> non-wiping requires_reconnect.
+    const genericProvider = new OAuthPkceTokenProvider({
+      clientId: "mnevie-custom-client",
+      clientVersion: "0.1.0",
+      deviceKey: "dev_1",
+      secretStore,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            error: "invalid_grant",
+            error_description: "invalid refresh token",
+          }),
+          { status: 400, headers: { "Content-Type": "application/json" } },
+        ),
+    });
+    await expect(genericProvider.forceRefresh()).rejects.toSatisfy(
+      (err: unknown) =>
+        err instanceof OAuthAuthError &&
+        err.reason === "requires_reconnect" &&
+        err.wipeRequired === false,
+    );
+
+    // Verify tenant_deleted / installation_revoked / stale_generation_takeover trigger wipeRequired.
+    for (const [status, body, expectedReason, expectedTakeover] of [
+      [403, { error: "tenant_deleted" }, "tenant_deleted", false],
+      [403, { error: "installation_revoked" }, "installation_revoked", false],
+      [
+        400,
+        { error: "invalid_grant", error_description: "device_revoked" },
+        "device_revoked",
+        false,
+      ],
+      [
+        400,
+        { error: "invalid_grant", error_description: "stale_generation_takeover" },
+        "stale_generation_takeover",
+        true,
+      ],
+    ] as const) {
+      let wipeCalls = 0;
+      const errProvider = new OAuthPkceTokenProvider({
+        clientId: "mnevie-custom-client",
+        clientVersion: "0.1.0",
+        deviceKey: "dev_1",
+        secretStore,
+        onWipeRequired: () => {
+          wipeCalls += 1;
+        },
+        fetchImpl: async () =>
+          new Response(JSON.stringify(body), {
+            status,
+            headers: { "Content-Type": "application/json" },
+          }),
+      });
+      await expect(errProvider.forceRefresh()).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof OAuthAuthError &&
+          err.reason === expectedReason &&
+          err.wipeRequired === true &&
+          err.takeover === expectedTakeover,
+      );
+      expect(wipeCalls).toBe(1);
+    }
+  });
+
+  it("supports headless PersonalTokenProvider backed by SecretStore", async () => {
+    const secretStore = createInMemorySecretStore();
+    const prefix = ["mnevie", "ing"].join("_");
+    const syntheticToken = `${prefix}_${crypto.randomBytes(6).toString("hex")}`;
+
+    const provider = new PersonalTokenProvider({ secretStore });
+    expect(await provider.getStatus()).toBe("signed_out");
+
+    await expect(provider.setToken("invalid-prefix-token")).rejects.toMatchObject({
+      reason: "invalid_personal_token",
+    });
+
+    await provider.setToken(syntheticToken);
+    expect(await provider.getStatus()).toBe("authenticated");
+    expect(await provider.getAccessToken()).toBe(syntheticToken);
+    await expect(provider.forceRefresh()).rejects.toMatchObject({
+      reason: "requires_reconnect",
+      wipeRequired: false,
+    });
+
+    await provider.clearCredentials();
+    expect(await provider.getStatus()).toBe("signed_out");
+  });
+});
