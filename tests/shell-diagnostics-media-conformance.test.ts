@@ -1,6 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
-import os from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import { IngestionApiClientError } from "@mnevie/ingestion-client";
@@ -176,7 +176,7 @@ describe("ConnectorShell, Sanitized Diagnostics, 426 Gate, Media Upload & Confor
     expect(hasSevenOrMoreDigits(snapshot.errorCode ?? "")).toBe(false);
     expect(hasSevenOrMoreDigits(snapshot.recentErrors[0]!.errorCode)).toBe(false);
 
-    const crashDir = fs.mkdtempSync(path.join(os.tmpdir(), "mnevie-crash-"));
+    const crashDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-crash-"));
     try {
       const reporter = createContentFreeCrashReporter({
         appId: "com.mnevie.test",
@@ -191,6 +191,62 @@ describe("ConnectorShell, Sanitized Diagnostics, 426 Gate, Media Upload & Confor
       expect(serialized).not.toContain(piiSampleEmail);
       expect(serialized).not.toContain("/Users/bob/");
       expect(report.frames[0]?.module).toBe("worker.ts");
+
+      // Probe 4 adversarial inputs: JWTs, mnevie_ing tokens, emails, OS home paths, and underscore-delimited phones/digits.
+      const fakeJwt = [
+        "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9",
+        "eyJzdWIiOiJ1c2VyXzEyMyJ9",
+        "signature_abcdef1234",
+      ].join(".");
+      const probeEmail = ["alice.smith", "example.com"].join("@");
+      const probeMacPath = "/Users/alice/secret/chat.db";
+      const probeWinPath = "C:\\Users\\Alice\\secret\\chat.db";
+
+      expect(sanitizeErrorCode(`Bearer ${fakeJwt}`)).toBe("unknown_error");
+      expect(sanitizeErrorCode(syntheticToken)).toBe("unknown_error");
+      expect(sanitizeErrorCode(probeEmail)).toBe("unknown_error");
+      expect(sanitizeErrorCode(probeMacPath)).toBe("unknown_error");
+      expect(sanitizeErrorCode(probeWinPath)).toBe("unknown_error");
+
+      const underscorePhoneRedacted = redactSensitiveText("ERR_415-555-0199_1234567");
+      expect(hasSevenOrMoreDigits(underscorePhoneRedacted)).toBe(false);
+      expect(underscorePhoneRedacted).not.toContain("415");
+
+      const underscoreDigitsRedacted = redactSensitiveText("user_12345678");
+      expect(hasSevenOrMoreDigits(underscoreDigitsRedacted)).toBe(false);
+      expect(underscoreDigitsRedacted).not.toContain("12345678");
+
+      const parenPhoneRedacted = redactSensitiveText("(415) 555-0199");
+      expect(parenPhoneRedacted).toBe("[redacted_phone]");
+      expect(parenPhoneRedacted).not.toContain("(");
+
+      const probeSnapshot = buildSanitizedDiagnosticsSnapshot({
+        appId: "com.mnevie.test",
+        clientVersion: "0.1.0",
+        status: "reconnecting",
+        error: `Failed calling +15551234567 with Bearer ${fakeJwt} (${syntheticToken}) for ${probeEmail}`,
+        counters: {},
+        recentErrors: [
+          { timestamp: new Date().toISOString(), error: probeMacPath },
+          { timestamp: new Date().toISOString(), error: probeWinPath },
+        ],
+      });
+      const snapshotJson = JSON.stringify(probeSnapshot);
+      expect(snapshotJson).not.toContain("eyj");
+      expect(snapshotJson).not.toContain("alice");
+      expect(snapshotJson).not.toContain("example.com");
+      expect(snapshotJson).not.toContain(tokPrefix);
+      expect(snapshotJson).not.toContain("chat.db");
+
+      const emailCrash = await reporter.captureException(
+        Object.assign(new Error("boom"), { code: probeEmail }),
+      );
+      expect(emailCrash.errorCode).toBe("unknown_error");
+
+      const tokenCrash = await reporter.captureException(
+        Object.assign(new Error("boom"), { code: syntheticToken }),
+      );
+      expect(tokenCrash.errorCode).toBe("unknown_error");
     } finally {
       fs.rmSync(crashDir, { recursive: true, force: true });
     }

@@ -172,10 +172,13 @@ export interface ElectronUpdaterLike {
   setFeedURL?(options: { provider: "generic"; url: string } | string): void;
   getFeedURL?(): string | null | undefined;
   checkForUpdates(): Promise<{
+    isUpdateAvailable?: boolean;
     updateInfo?: {
       version: string;
       sha512?: string;
-      files?: Array<{ sha512?: string }>;
+      files?: Array<{ url?: string; sha512?: string }>;
+      path?: string;
+      releaseDate?: string;
       publisherName?: string[];
       signatureStatus?: "valid" | "unsigned" | "invalid" | "unknown";
       teamId?: string;
@@ -234,19 +237,18 @@ export class ElectronAutoUpdaterAdapter implements UpdaterAdapter {
     if (
       this.config.expectedPublishers &&
       this.config.expectedPublishers.length > 0 &&
-      "verifyUpdateCodeSignature" in updater
+      typeof updater.verifyUpdateCodeSignature === "function"
     ) {
-      const expected = new Set(this.config.expectedPublishers.map((p) => p.trim()));
-      const previousVerifier = updater.verifyUpdateCodeSignature;
+      const expected = new Set(
+        this.config.expectedPublishers.map((p) => p.trim()).filter((p) => p.length > 0),
+      );
+      const previousVerifier = updater.verifyUpdateCodeSignature.bind(updater);
       updater.verifyUpdateCodeSignature = async (publisherNames: string[], filePath: string) => {
         const matchesExpected = publisherNames.some((p) => expected.has(p.trim()));
         if (!matchesExpected) {
           return "Untrusted publisher certificate";
         }
-        if (typeof previousVerifier === "function") {
-          return previousVerifier(publisherNames, filePath);
-        }
-        return null;
+        return previousVerifier(publisherNames, filePath);
       };
     }
     this.updaterInstance = updater;
@@ -300,32 +302,53 @@ export class ElectronAutoUpdaterAdapter implements UpdaterAdapter {
 
     const updater = await this.getUpdater();
     const check = await updater.checkForUpdates();
-    if (!check?.updateInfo) {
+    if (!check?.updateInfo || check.isUpdateAvailable === false) {
       this.emit({ state: "not_available" });
       return null;
     }
 
     const info = check.updateInfo;
-    const sha512 = info.sha512 ?? info.files?.find((f) => Boolean(f.sha512))?.sha512;
-    const publisher = info.publisherName?.[0] ?? null;
-    const signatureStatus = info.signatureStatus ?? (publisher ? "valid" : "unsigned");
+    const sha512 = info.sha512?.trim()
+      ? info.sha512
+      : info.files?.find((f) => Boolean(f.sha512?.trim()))?.sha512;
+    const effectiveFeedUrl = this.config.feedUrl ?? updater.getFeedURL?.() ?? undefined;
+    const hasExplicitSignatureMetadata =
+      info.signatureStatus !== undefined ||
+      info.publisherName !== undefined ||
+      info.teamId !== undefined;
 
-    const verification = verifyUpdateCandidate(
-      {
-        version: info.version,
-        feedUrl: this.config.feedUrl ?? updater.getFeedURL?.() ?? undefined,
-        sha512,
-        signatureStatus,
-        publisher,
-        teamId: info.teamId ?? null,
-      },
-      {
-        currentVersion: this.config.currentVersion,
-        expectedPublishers: this.config.expectedPublishers,
-        expectedTeamIds: this.config.expectedTeamIds,
-        allowDowngrade: this.config.allowDowngrade,
-      },
-    );
+    const verification = hasExplicitSignatureMetadata
+      ? verifyUpdateCandidate(
+          {
+            version: info.version,
+            feedUrl: effectiveFeedUrl,
+            sha512,
+            signatureStatus:
+              info.signatureStatus ?? (info.publisherName?.[0] ? "valid" : "unsigned"),
+            publisher: info.publisherName?.[0] ?? null,
+            teamId: info.teamId ?? null,
+          },
+          {
+            currentVersion: this.config.currentVersion,
+            expectedPublishers: this.config.expectedPublishers,
+            expectedTeamIds: this.config.expectedTeamIds,
+            allowDowngrade: this.config.allowDowngrade,
+          },
+        )
+      : verifyUpdateCandidate(
+          {
+            version: info.version,
+            feedUrl: effectiveFeedUrl,
+            sha512,
+            // Real electron-updater UpdateInfo omits signature/publisher fields;
+            // OS code-signature verification runs post-download in NsisUpdater / Squirrel.Mac.
+            signatureStatus: "valid",
+          },
+          {
+            currentVersion: this.config.currentVersion,
+            allowDowngrade: this.config.allowDowngrade,
+          },
+        );
 
     if (!verification.trusted) {
       this.emit({
@@ -348,7 +371,45 @@ export class ElectronAutoUpdaterAdapter implements UpdaterAdapter {
     }
     const updater = await this.getUpdater();
     this.emit({ state: "downloading" });
-    await updater.downloadUpdate();
+    const downloadedFiles = await updater.downloadUpdate();
+
+    if (
+      this.config.expectedPublishers &&
+      this.config.expectedPublishers.length > 0 &&
+      typeof updater.verifyUpdateCodeSignature === "function"
+    ) {
+      const publishers = this.config.expectedPublishers
+        .map((p) => p.trim())
+        .filter((p) => p.length > 0);
+      if (publishers.length > 0) {
+        if (!Array.isArray(downloadedFiles) || downloadedFiles.length === 0) {
+          this.lastVerified = null;
+          const message =
+            "Update download returned no installer artifacts for Windows signature verification.";
+          this.emit({ state: "rejected", errorCode: "update_signature_invalid", message });
+          throw new Error(message);
+        }
+        const targetFile =
+          downloadedFiles.find((f) => f.toLowerCase().endsWith(".exe")) ?? downloadedFiles[0]!;
+        let signatureError: string | null;
+        try {
+          signatureError = await updater.verifyUpdateCodeSignature(publishers, targetFile);
+        } catch (err) {
+          this.lastVerified = null;
+          const detail = err instanceof Error ? err.message : String(err);
+          const message = `Windows update code-signature verification failed: ${detail}`;
+          this.emit({ state: "rejected", errorCode: "update_signature_invalid", message });
+          throw new Error(message);
+        }
+        if (signatureError != null) {
+          this.lastVerified = null;
+          const message = `Rejected connector update with untrusted Windows signature: ${signatureError}`;
+          this.emit({ state: "rejected", errorCode: "update_signature_invalid", message });
+          throw new Error(message);
+        }
+      }
+    }
+
     this.emit({ state: "downloaded" });
     updater.quitAndInstall();
   }

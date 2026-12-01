@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { app } from "electron";
 import { INGESTION_SCHEMA_VERSION } from "@mnevie/ingestion-protocol";
@@ -25,7 +25,7 @@ async function runElectronSmokeChecks(): Promise<{
   sqliteEncryptedOk: boolean;
   sqliteWrongKeyRejected: boolean;
 }> {
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mnevie-electron-smoke-"));
+  const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-electron-smoke-"));
   try {
     const adapters = createElectronPlatformAdapters({
       appSubdir: "mnevie-smoke",

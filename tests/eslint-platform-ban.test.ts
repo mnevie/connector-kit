@@ -1,12 +1,12 @@
 import fs from "node:fs";
-import os from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { ESLint } from "eslint";
 import { describe, expect, it } from "vitest";
 
 describe("ESLint src/platform/ isolation ban", () => {
   it("rejects process.platform, bypasses, and direct Electron OS APIs outside src/platform/ and allows inside", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mnevie-eslint-ban-"));
+    const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-eslint-ban-"));
     try {
       const eslint = new ESLint({
         overrideConfigFile: path.resolve("eslint.config.mjs"),
@@ -36,6 +36,12 @@ describe("ESLint src/platform/ isolation ban", () => {
       const appLoginItem = `import { app } from "electron";\napp.setLoginItemSettings({ openAtLogin: true });`;
       const appBracket = `import { app } from "electron";\nexport const p = app["getPath"]("userData");`;
       const appDestruct = `import { app } from "electron";\nconst { setLoginItemSettings } = app;\nexport const f = setLoginItemSettings;`;
+      const defaultOsImportAlias = `import myOs from "node:os";\nexport const p = myOs.${plat}();`;
+      const aliasedAppGetPath = `import { app as myApp } from "electron";\nexport const p = myApp.getPath("userData");`;
+      const defaultElectronAlias = `import myElectron from "electron";\nexport const s = myElectron.safeStorage;`;
+      const procVarAlias = `const p = process;\nexport const x = p.${plat};`;
+      const computedConcat = `export const x = process["plat" + "form"];`;
+      const globalReflectGet = `export const x = globalThis.Reflect.get(process, "${plat}");`;
 
       for (const badCode of [
         `export const p = ${dotAccess};\n`,
@@ -60,6 +66,12 @@ describe("ESLint src/platform/ isolation ban", () => {
         `${appLoginItem}\n`,
         `${appBracket}\n`,
         `${appDestruct}\n`,
+        `${defaultOsImportAlias}\n`,
+        `${aliasedAppGetPath}\n`,
+        `${defaultElectronAlias}\n`,
+        `${procVarAlias}\n`,
+        `${computedConcat}\n`,
+        `${globalReflectGet}\n`,
       ]) {
         const results = await eslint.lintText(badCode, {
           filePath: path.join(tempDir, "src", "bad.ts"),

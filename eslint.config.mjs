@@ -48,27 +48,27 @@ export default tseslint.config(
           paths: [
             {
               name: "os",
-              importNames: ["platform"],
+              importNames: ["default", "platform"],
               message: PLATFORM_BAN_MESSAGE,
             },
             {
               name: "node:os",
-              importNames: ["platform"],
+              importNames: ["default", "platform"],
               message: PLATFORM_BAN_MESSAGE,
             },
             {
               name: "process",
-              importNames: ["platform"],
+              importNames: ["default", "platform"],
               message: PLATFORM_BAN_MESSAGE,
             },
             {
               name: "node:process",
-              importNames: ["platform"],
+              importNames: ["default", "platform"],
               message: PLATFORM_BAN_MESSAGE,
             },
             {
               name: "electron",
-              importNames: ["safeStorage", "Tray", "Notification"],
+              importNames: ["default", "safeStorage", "Tray", "Notification"],
               message: OS_API_BAN_MESSAGE,
             },
           ],
@@ -116,8 +116,17 @@ export default tseslint.config(
         "error",
         {
           selector:
+            "ImportDeclaration[source.value=/^(?:node:)?(?:os|process)$/] > ImportDefaultSpecifier",
+          message: PLATFORM_BAN_MESSAGE,
+        },
+        {
+          selector:
             "ImportDeclaration[source.value=/^(?:node:)?(?:os|process)$/] > ImportNamespaceSpecifier",
           message: PLATFORM_BAN_MESSAGE,
+        },
+        {
+          selector: "ImportDeclaration[source.value='electron'] > ImportDefaultSpecifier",
+          message: OS_API_BAN_MESSAGE,
         },
         {
           selector: "ImportDeclaration[source.value='electron'] > ImportNamespaceSpecifier",
@@ -130,6 +139,16 @@ export default tseslint.config(
         {
           selector: "MemberExpression[object.name='os'][property.value='platform']",
           message: PLATFORM_BAN_MESSAGE,
+        },
+        {
+          selector:
+            "MemberExpression[object.name=/^(?:process|os)$/][computed=true][property.type!='Literal']",
+          message: PLATFORM_BAN_MESSAGE,
+        },
+        {
+          selector:
+            "MemberExpression[object.name=/^(?:app|electron)$/][computed=true][property.type!='Literal']",
+          message: OS_API_BAN_MESSAGE,
         },
         {
           selector:
@@ -153,52 +172,71 @@ export default tseslint.config(
         },
         {
           selector:
-            "VariableDeclarator[init.name='process'] ObjectPattern > Property[key.name='platform']",
+            "MemberExpression[object.type='MemberExpression'][object.property.name='process'][computed=true][property.type!='Literal']",
           message: PLATFORM_BAN_MESSAGE,
         },
         {
           selector:
-            "VariableDeclarator[init.name='os'] ObjectPattern > Property[key.name='platform']",
+            "MemberExpression[object.type='MemberExpression'][object.property.value='process'][computed=true][property.type!='Literal']",
+          message: PLATFORM_BAN_MESSAGE,
+        },
+        {
+          selector: "VariableDeclarator[init.name=/^(?:process|os)$/]",
           message: PLATFORM_BAN_MESSAGE,
         },
         {
           selector:
-            "VariableDeclarator[init.type='MemberExpression'][init.property.name='process'] ObjectPattern > Property[key.name='platform']",
+            "VariableDeclarator[init.type='MemberExpression'][init.property.name=/^(?:process|os)$/]",
           message: PLATFORM_BAN_MESSAGE,
         },
         {
           selector:
-            "VariableDeclarator[init.type='MemberExpression'][init.property.value='process'] ObjectPattern > Property[key.name='platform']",
+            "VariableDeclarator[init.type='MemberExpression'][init.property.value=/^(?:process|os)$/]",
           message: PLATFORM_BAN_MESSAGE,
         },
         {
           selector:
-            "CallExpression[callee.object.name='Reflect'][callee.property.name='get'][arguments.0.name=/^(?:process|os)$/][arguments.1.value='platform']",
+            "CallExpression[callee.property.name='get'][arguments.0.name=/^(?:process|os)$/][arguments.1.value='platform']",
           message: PLATFORM_BAN_MESSAGE,
         },
         {
           selector:
-            "CallExpression[callee.object.name='Reflect'][callee.property.name='get'][arguments.0.type='MemberExpression'][arguments.0.property.name='process'][arguments.1.value='platform']",
+            "CallExpression[callee.property.name='get'][arguments.0.name=/^(?:process|os)$/][arguments.1.type!='Literal']",
           message: PLATFORM_BAN_MESSAGE,
         },
         {
           selector:
-            "MemberExpression[object.name='app'][property.value=/^(?:setLoginItemSettings|getPath)$/]",
+            "CallExpression[callee.property.name='get'][arguments.0.type='MemberExpression'][arguments.0.property.name='process'][arguments.1.value='platform']",
+          message: PLATFORM_BAN_MESSAGE,
+        },
+        {
+          selector:
+            "CallExpression[callee.property.name='get'][arguments.0.type='MemberExpression'][arguments.0.property.value='process'][arguments.1.value='platform']",
+          message: PLATFORM_BAN_MESSAGE,
+        },
+        {
+          selector:
+            "CallExpression[callee.property.name='get'][arguments.0.type='MemberExpression'][arguments.0.property.name='process'][arguments.1.type!='Literal']",
+          message: PLATFORM_BAN_MESSAGE,
+        },
+        {
+          selector:
+            "MemberExpression[property.name=/^(?:setLoginItemSettings|getPath|safeStorage|Tray|Notification)$/]",
           message: OS_API_BAN_MESSAGE,
         },
         {
           selector:
-            "VariableDeclarator[init.name='app'] ObjectPattern > Property[key.name=/^(?:setLoginItemSettings|getPath)$/]",
+            "MemberExpression[property.value=/^(?:setLoginItemSettings|getPath|safeStorage|Tray|Notification)$/]",
           message: OS_API_BAN_MESSAGE,
         },
         {
           selector:
-            "MemberExpression[object.name='electron'][property.value=/^(?:safeStorage|Tray|Notification)$/]",
+            "ObjectPattern > Property[key.name=/^(?:setLoginItemSettings|getPath|safeStorage|Tray|Notification)$/]",
           message: OS_API_BAN_MESSAGE,
         },
         {
           selector:
-            "VariableDeclarator[init.name='electron'] ObjectPattern > Property[key.name=/^(?:safeStorage|Tray|Notification)$/]",
+            "CallExpression[callee.property.name='get'][arguments.1.value=/^(?:setLoginItemSettings|getPath|safeStorage|Tray|Notification)$/]",
           message: OS_API_BAN_MESSAGE,
         },
       ],
