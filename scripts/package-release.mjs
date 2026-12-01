@@ -23,7 +23,7 @@ const args = [
 ];
 
 if (platformKind === "macos") {
-  args.push("--mac", "dmg");
+  args.push("--mac", "dmg", "zip");
   if (!hasAppleSigning) {
     args.push("-c.mac.identity=null");
   }

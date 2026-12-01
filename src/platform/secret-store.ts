@@ -137,6 +137,11 @@ export class ElectronSafeStorageSecretStore implements SecretStore {
     }
     if (decrypted.shouldReEncrypt) {
       const rotated = await safeStorage.encryptStringAsync(decrypted.result);
+      if (!Buffer.isBuffer(rotated) || rotated.byteLength === 0) {
+        throw new SecretStoreUnavailableError(
+          `OS safeStorage returned an empty encrypted buffer while re-encrypting secret "${key}".`,
+        );
+      }
       writeAtomicSecretFile(target, rotated);
     }
     return decrypted.result;

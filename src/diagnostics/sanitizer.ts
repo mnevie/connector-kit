@@ -13,10 +13,10 @@ import { EncryptedDatabaseError } from "../storage/errors.js";
 const DIGIT_SEQUENCE_REGEX = /\d(?:[\d._:-]*\d)+/g;
 const MAX_ERROR_CODE_LENGTH = 64;
 
-function stripLongDigitSequences(value: string): string {
+function stripLongDigitSequences(value: string, replacement = "_"): string {
   return value.replace(DIGIT_SEQUENCE_REGEX, (match) => {
     const digitCount = match.replace(/\D/g, "").length;
-    return digitCount >= 7 ? "_" : match;
+    return digitCount >= 7 ? replacement : match;
   });
 }
 
@@ -30,6 +30,40 @@ export function hasSevenOrMoreDigits(value: string): boolean {
     }
   }
   return /\d{7,}/.test(value);
+}
+
+const MNEVIE_TOKEN_PATTERN = new RegExp(
+  `(?<![A-Za-z0-9])(?:${["mnevie", "ing"].join("_")}|${["mnevie", "wi"].join("_")})_[A-Za-z0-9_-]{2,}`,
+  "g",
+);
+
+const PROVIDER_SECRET_PATTERN =
+  /(?<![A-Za-z0-9])(?:ghp_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,}|gho_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|sk-(?:proj-)?[A-Za-z0-9_-]{12,})/g;
+
+const JWT_PATTERN =
+  /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}(?:\.[A-Za-z0-9_-]{4,})?(?![A-Za-z0-9_-])/g;
+
+const PHONE_PATTERN =
+  /(?<![A-Za-z0-9])(?:\+\d[\d\s().-]{5,}|\(\d{2,4}\)\s*\d[\d\s().-]{3,}|\d[\d\s().-]{5,})\d(?![A-Za-z0-9])/g;
+
+export function redactSensitiveText(input: string): string {
+  const scrubbed = input
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
+    .replace(MNEVIE_TOKEN_PATTERN, "[redacted_token]")
+    .replace(PROVIDER_SECRET_PATTERN, "[redacted_token]")
+    .replace(JWT_PATTERN, "[redacted_jwt]")
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi, "[redacted_email]")
+    .replace(PHONE_PATTERN, (match) => {
+      const digitCount = match.replace(/\D/g, "").length;
+      return digitCount >= 7 ? "[redacted_phone]" : match;
+    })
+    .replace(/(?<![A-Za-z0-9])[A-Z0-9]{4}-[A-Z0-9]{4}(?![A-Za-z0-9])/g, "[redacted_code]")
+    .replace(/\/Users\/[^/\s]+/g, "/Users/[redacted]")
+    .replace(/\/home\/[^/\s]+/g, "/home/[redacted]")
+    .replace(/[A-Za-z]:\\Users\\[^\\\s]+/gi, "C:\\Users\\[redacted]")
+    .replace(/\?[^\s"'`]+/g, "?[redacted]");
+
+  return stripLongDigitSequences(scrubbed, "[redacted_digits]");
 }
 
 export function sanitizeErrorCode(raw: unknown): string {
@@ -47,7 +81,23 @@ export function sanitizeErrorCode(raw: unknown): string {
     candidate = raw;
   }
 
-  const scrubbedDigits = stripLongDigitSequences(candidate.trim().toLowerCase());
+  const trimmed = candidate.trim();
+  if (!trimmed) {
+    return "unknown_error";
+  }
+
+  const redacted = redactSensitiveText(trimmed);
+  // Reject any free-form text, OS file paths, emails, query strings, JWTs, or secret tokens
+  // instead of normalizing arbitrary user/secret payloads into an errorCode.
+  if (
+    /\[redacted(?:_(?:token|jwt|email))?\]/i.test(redacted) ||
+    /[\s/\\@?=]/.test(redacted)
+  ) {
+    return "unknown_error";
+  }
+
+  const withoutSafeRedactions = redacted.replace(/\[redacted_(?:phone|digits|code)\]/gi, "_");
+  const scrubbedDigits = stripLongDigitSequences(withoutSafeRedactions.toLowerCase());
   const normalized = scrubbedDigits
     .replace(/[^a-z0-9_.:-]+/g, "_")
     .replace(/_+/g, "_")
@@ -58,25 +108,6 @@ export function sanitizeErrorCode(raw: unknown): string {
     return "unknown_error";
   }
   return normalized;
-}
-
-const MNEVIE_TOKEN_PATTERN = new RegExp(
-  `\\b(?:${["mnevie", "ing"].join("_")}|${["mnevie", "wi"].join("_")})_[A-Za-z0-9_-]{4,}\\b`,
-  "g",
-);
-
-export function redactSensitiveText(input: string): string {
-  return input
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "Bearer [redacted]")
-    .replace(MNEVIE_TOKEN_PATTERN, "[redacted_token]")
-    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[redacted_jwt]")
-    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/gi, "[redacted_email]")
-    .replace(/(?<!\w)\+?\d[\d\s().-]{6,}\d(?!\w)/g, "[redacted_phone]")
-    .replace(/\b[A-Z0-9]{4}-[A-Z0-9]{4}\b/g, "[redacted_code]")
-    .replace(/\/Users\/[^/\s]+\//g, "/Users/[redacted]/")
-    .replace(/\/home\/[^/\s]+\//g, "/home/[redacted]/")
-    .replace(/[A-Za-z]:\\Users\\[^\\\s]+\\/gi, "C:\\Users\\[redacted]\\")
-    .replace(/\?[^\s"'`]+/g, "?[redacted]");
 }
 
 const SanitizedErrorCodeSchema = z

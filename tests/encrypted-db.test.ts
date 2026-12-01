@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import os from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import Database from "better-sqlite3-multiple-ciphers";
 import { describe, expect, it } from "vitest";
@@ -13,7 +13,7 @@ import {
 
 describe("EncryptedConnectorStore (better-sqlite3-multiple-ciphers)", () => {
   it("creates encrypted chacha20 DB, runs migrations, supports all 6 tables, and wipes cleanly", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mnevie-db-test-"));
+    const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-db-test-"));
     try {
       const dbPath = path.join(tempDir, "connector.db");
       const secretStore = createInMemorySecretStore();
@@ -141,7 +141,7 @@ describe("EncryptedConnectorStore (better-sqlite3-multiple-ciphers)", () => {
   });
 
   it("fails closed on missing DEK, wrong DEK, plaintext DB, and corrupted pages (F07-T2-04)", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mnevie-db-fail-"));
+    const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-db-fail-"));
     try {
       const dbPath = path.join(tempDir, "connector.db");
       const secretStore = createInMemorySecretStore();

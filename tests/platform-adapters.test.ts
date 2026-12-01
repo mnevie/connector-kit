@@ -1,5 +1,5 @@
 import fs from "node:fs";
-import os from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -46,7 +46,7 @@ describe("src/platform OS abstraction & adapters", () => {
   });
 
   it("encrypts, decrypts, re-encrypts, and shreds secrets via Electron async safeStorage", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mnevie-sec-"));
+    const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-sec-"));
     try {
       let shouldReEncrypt = false;
       const reEncryptedValues: string[] = [];
@@ -91,6 +91,24 @@ describe("src/platform OS abstraction & adapters", () => {
       fs.writeFileSync(path.join(tempDir, files[0]!), Buffer.from("tampered-bytes"));
       await expect(store.getSecret("sqlite_dek_v1")).rejects.toThrow(SecretDecryptionError);
 
+      // Verify shouldReEncrypt fails closed if encryptStringAsync returns an empty buffer.
+      shouldReEncrypt = true;
+      await store.setSecret("sqlite_dek_v1", "secret-dek-v2");
+      const emptyEncryptStore = new ElectronSafeStorageSecretStore({
+        secretsDir: tempDir,
+        safeStorage: {
+          ...mockSafeStorage,
+          async encryptStringAsync() {
+            return Buffer.alloc(0);
+          },
+        },
+      });
+      await expect(emptyEncryptStore.getSecret("sqlite_dek_v1")).rejects.toThrow(
+        SecretStoreUnavailableError,
+      );
+      // Original ciphertext on disk must remain intact and non-empty.
+      expect(fs.readFileSync(path.join(tempDir, files[0]!)).byteLength).toBeGreaterThan(0);
+
       await store.clearAll();
       expect(fs.readdirSync(tempDir).length).toBe(0);
     } finally {
@@ -99,7 +117,7 @@ describe("src/platform OS abstraction & adapters", () => {
   });
 
   it("fails closed when safeStorage encryption is unavailable", async () => {
-    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mnevie-sec-unavail-"));
+    const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-sec-unavail-"));
     try {
       const store = new ElectronSafeStorageSecretStore({
         secretsDir: tempDir,
@@ -303,5 +321,113 @@ describe("src/platform OS abstraction & adapters", () => {
     expect(events).toContain("rejected");
     await expect(adapter.downloadAndInstall()).rejects.toThrow(/unverified/);
     expect(downloadCalled).toBe(false);
+
+    // Real electron-updater UpdateInfo shape (no signatureStatus/publisherName/teamId) + isUpdateAvailable=false.
+    let availableFlag = false;
+    let macQuitCalled = false;
+    const realShapeSha = "c".repeat(88);
+    const realMacAdapter = new ElectronAutoUpdaterAdapter({
+      currentVersion: "0.2.0",
+      feedUrl: "https://downloads.mnevie.com/releases",
+      expectedPublishers: ["Mnevie Inc."],
+      updaterLoader: async () => ({
+        autoDownload: true,
+        allowDowngrade: true,
+        setFeedURL: () => {},
+        checkForUpdates: async () =>
+          availableFlag
+            ? {
+                isUpdateAvailable: true,
+                updateInfo: {
+                  version: "0.3.0",
+                  sha512: "",
+                  files: [{ url: "MnevieConnector-0.3.0-arm64.zip", sha512: realShapeSha }],
+                  path: "MnevieConnector-0.3.0-arm64.zip",
+                  releaseDate: "2026-12-01T00:00:00.000Z",
+                },
+              }
+            : {
+                isUpdateAvailable: false,
+                updateInfo: {
+                  version: "0.2.0",
+                  sha512: realShapeSha,
+                  files: [{ url: "MnevieConnector-0.2.0-arm64.zip", sha512: realShapeSha }],
+                  path: "MnevieConnector-0.2.0-arm64.zip",
+                  releaseDate: "2026-12-01T00:00:00.000Z",
+                },
+              },
+        downloadUpdate: async () => ["/tmp/MnevieConnector-0.3.0-arm64.zip"],
+        quitAndInstall: () => {
+          macQuitCalled = true;
+        },
+      }),
+    });
+
+    const macEvents: string[] = [];
+    realMacAdapter.onStatus((e) => macEvents.push(e.state));
+    expect(await realMacAdapter.checkForUpdates()).toBeNull();
+    expect(macEvents).toEqual(["checking", "not_available"]);
+
+    availableFlag = true;
+    expect(await realMacAdapter.checkForUpdates()).toEqual({ trusted: true, reason: "verified" });
+    await realMacAdapter.downloadAndInstall();
+    expect(macQuitCalled).toBe(true);
+    expect(macEvents).toContain("available");
+    expect(macEvents).toContain("downloaded");
+
+    // Windows NsisUpdater signature enforcement: fail closed when verifyUpdateCodeSignature rejects or throws.
+    let sigResult: string | null = "Publisher certificate mismatch";
+    let shouldThrowSig = false;
+    let winQuitCalls = 0;
+    const mockWin = {
+      autoDownload: true,
+      allowDowngrade: true,
+      setFeedURL: () => {},
+      checkForUpdates: async () => ({
+        isUpdateAvailable: true,
+        updateInfo: {
+          version: "0.3.0",
+          sha512: realShapeSha,
+          files: [{ url: "MnevieConnector-Setup-0.3.0.exe", sha512: realShapeSha }],
+          path: "MnevieConnector-Setup-0.3.0.exe",
+          releaseDate: "2026-12-01T00:00:00.000Z",
+        },
+      }),
+      downloadUpdate: async () => ["C:\\temp\\MnevieConnector-Setup-0.3.0.exe"],
+      quitAndInstall: () => {
+        winQuitCalls += 1;
+      },
+      verifyUpdateCodeSignature: async (_publishers: string[], _filePath: string) => {
+        if (shouldThrowSig) {
+          throw new Error("Authenticode verification crashed");
+        }
+        return sigResult;
+      },
+    };
+    const winAdapter = new ElectronAutoUpdaterAdapter({
+      currentVersion: "0.2.0",
+      feedUrl: "https://downloads.mnevie.com/releases",
+      expectedPublishers: ["Mnevie Inc."],
+      updaterLoader: async () => mockWin,
+    });
+
+    expect(await winAdapter.checkForUpdates()).toEqual({ trusted: true, reason: "verified" });
+    await expect(winAdapter.downloadAndInstall()).rejects.toThrow(/untrusted Windows signature/i);
+    expect(winQuitCalls).toBe(0);
+    // Also verify the getUpdater wrapper rejects untrusted publishers directly.
+    expect(await mockWin.verifyUpdateCodeSignature(["Evil Corp"], "C:\\temp\\evil.exe")).toBe(
+      "Untrusted publisher certificate",
+    );
+
+    shouldThrowSig = true;
+    expect(await winAdapter.checkForUpdates()).toEqual({ trusted: true, reason: "verified" });
+    await expect(winAdapter.downloadAndInstall()).rejects.toThrow(/code-signature verification failed/i);
+    expect(winQuitCalls).toBe(0);
+
+    shouldThrowSig = false;
+    sigResult = null;
+    expect(await winAdapter.checkForUpdates()).toEqual({ trusted: true, reason: "verified" });
+    await winAdapter.downloadAndInstall();
+    expect(winQuitCalls).toBe(1);
   });
 });

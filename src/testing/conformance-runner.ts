@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import {
   InMemoryIngestionMockServer,
@@ -62,7 +62,7 @@ export async function runConnectorKitConformance(
   });
 
   // 2. Encrypted SQLite fail-closed + 6-table schema + atomic wipe conformance.
-  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "mnevie-ck-conformance-"));
+  const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-ck-conformance-"));
   try {
     const dbPath = path.join(tempDir, "connector.db");
     const secretStore = createInMemorySecretStore();
