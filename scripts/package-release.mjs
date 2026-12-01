@@ -11,8 +11,16 @@ const hasAppleNotarization = Boolean(
   process.env.APPLE_API_KEY && process.env.APPLE_API_KEY_ID && process.env.APPLE_API_ISSUER,
 );
 const hasWindowsSigning = Boolean(process.env.WIN_CSC_LINK && process.env.WIN_CSC_KEY_PASSWORD);
+const shouldPublish = process.env.MNEVIE_RELEASE_PUBLISH === "1";
 
-const args = ["exec", "electron-builder", "--config", "electron-builder.release.yml"];
+const args = [
+  "exec",
+  "electron-builder",
+  "--config",
+  "electron-builder.release.yml",
+  "--publish",
+  shouldPublish ? "always" : "never",
+];
 
 if (platformKind === "macos") {
   args.push("--mac", "dmg");
