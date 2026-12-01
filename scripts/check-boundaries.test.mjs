@@ -136,3 +136,33 @@ test("rejects internal URLs, GCP project IDs, secrets, and personal PII", (t) =>
   );
   assert.throws(() => checkBoundaries(dir), /non-synthetic E\.164 phone PII/);
 });
+
+test("scans RFC1918 172.16-31 IPs, .env*/.txt/.toml/.ini files, and nested package.json manifests", (t) => {
+  const dir = makeTempRepo();
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+
+  fs.writeFileSync(path.join(dir, ".env.example"), `MNEVIE_HOST=http://${["172", "16", "0", "5"].join(".")}:3006\n`);
+  assert.throws(() => checkBoundaries(dir), /RFC1918 cluster IP/);
+  fs.unlinkSync(path.join(dir, ".env.example"));
+
+  fs.writeFileSync(path.join(dir, "notes.toml"), `host = "http://api.${["mnevie", "internal"].join(".")}"\n`);
+  assert.throws(() => checkBoundaries(dir), /internal mnevie host/);
+  fs.unlinkSync(path.join(dir, "notes.toml"));
+
+  fs.writeFileSync(path.join(dir, "config.ini"), `proj=${["mnevie", "staging"].join("-")}\n`);
+  assert.throws(() => checkBoundaries(dir), /hardcoded GCP project ID/);
+  fs.unlinkSync(path.join(dir, "config.ini"));
+
+  fs.writeFileSync(path.join(dir, "notes.txt"), `secret=${["mnevie", "wi"].join("_")}_secretValue123456\n`);
+  assert.throws(() => checkBoundaries(dir), /Mnevie ingestion token literal/);
+  fs.unlinkSync(path.join(dir, "notes.txt"));
+
+  const nestedDir = path.join(dir, "examples", "demo");
+  fs.mkdirSync(nestedDir, { recursive: true });
+  const privatePkg = ["@mnevie", "db"].join("/");
+  fs.writeFileSync(
+    path.join(nestedDir, "package.json"),
+    JSON.stringify({ name: "demo", dependencies: { [privatePkg]: "1.0.0" } }, null, 2),
+  );
+  assert.throws(() => checkBoundaries(dir), /Forbidden private @mnevie package/);
+});

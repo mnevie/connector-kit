@@ -4,18 +4,25 @@ import {
   IngestEventsBatchRequestSchema,
   type IngestEventsBatchRequest,
 } from "@mnevie/ingestion-protocol";
-import { IngestionClient, type IngestionClientConfig } from "@mnevie/ingestion-client";
+import {
+  IngestionApiClientError,
+  IngestionClient,
+  type IngestionClientConfig,
+} from "@mnevie/ingestion-client";
 
-export {
-  getPlatformInfo,
-  getPlatformKind,
-  type PlatformInfo,
-  type PlatformKind,
-} from "./platform/index.js";
+export * from "./platform/index.js";
+export * from "./storage/index.js";
+export * from "./auth/index.js";
+export * from "./diagnostics/index.js";
+export * from "./media/index.js";
+export * from "./runtime/index.js";
+export * from "./shell/index.js";
+
 export {
   INGESTION_API_BASE_URL,
   INGESTION_SCHEMA_VERSION,
   IngestEventsBatchRequestSchema,
+  IngestionApiClientError,
   IngestionClient,
 };
 export type { IngestEventsBatchRequest, IngestionClientConfig };
