@@ -19,6 +19,30 @@
       "types": "./dist/platform/index.d.ts",
       "default": "./dist/platform/index.js"
     },
+    "./storage": {
+      "types": "./dist/storage/index.d.ts",
+      "default": "./dist/storage/index.js"
+    },
+    "./auth": {
+      "types": "./dist/auth/index.d.ts",
+      "default": "./dist/auth/index.js"
+    },
+    "./runtime": {
+      "types": "./dist/runtime/index.d.ts",
+      "default": "./dist/runtime/index.js"
+    },
+    "./shell": {
+      "types": "./dist/shell/index.d.ts",
+      "default": "./dist/shell/index.js"
+    },
+    "./diagnostics": {
+      "types": "./dist/diagnostics/index.d.ts",
+      "default": "./dist/diagnostics/index.js"
+    },
+    "./media": {
+      "types": "./dist/media/index.d.ts",
+      "default": "./dist/media/index.js"
+    },
     "./testing": {
       "types": "./dist/testing/index.d.ts",
       "default": "./dist/testing/index.js"
@@ -45,7 +69,8 @@
     "test": "pnpm run build && pnpm run test:boundaries && pnpm run test:unit",
     "package:smoke": "pnpm run build && electron-builder --dir --config electron-builder.smoke.yml",
     "package:release": "pnpm run build && node scripts/package-release.mjs",
-    "smoke:electron": "node scripts/electron-smoke.mjs"
+    "smoke:electron": "node scripts/electron-smoke.mjs",
+    "sample:electron": "pnpm run build && electron dist/examples/reference-connector.js"
   },
   "dependencies": {
     "@mnevie/ingestion-client": "0.2.0",

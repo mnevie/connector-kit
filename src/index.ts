@@ -17,6 +17,7 @@ export * from "./diagnostics/index.js";
 export * from "./media/index.js";
 export * from "./runtime/index.js";
 export * from "./shell/index.js";
+export * from "./examples/reference-connector.js";
 
 export {
   INGESTION_API_BASE_URL,

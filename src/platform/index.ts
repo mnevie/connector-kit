@@ -22,11 +22,18 @@ export type {
 } from "./types.js";
 export { getDefaultDeviceName, getPlatformInfo, getPlatformKind } from "./os-info.js";
 export {
+  configureElectronUserDataPath,
   createDirectoryAppPaths,
   createElectronAppPaths,
   ensureAppDirectories,
   type ElectronAppPathProvider,
 } from "./paths.js";
+export {
+  exitElectronApp,
+  isElectronRuntime,
+  quitElectronApp,
+  whenElectronReady,
+} from "./electron-runtime.js";
 export {
   ElectronSafeStorageSecretStore,
   SecretDecryptionError,
@@ -66,6 +73,7 @@ export {
 export {
   acquireSingleInstanceLock,
   type ElectronSingleInstanceAppLike,
+  type SecondInstanceDetails,
 } from "./single-instance.js";
 export {
   createElectronWindowFactory,
@@ -77,16 +85,21 @@ import { getElectronModuleOrNull } from "./electron-runtime.js";
 import { createElectronLoginItemAdapter } from "./login-item.js";
 import { createElectronNotificationAdapter } from "./notifications.js";
 import { getPlatformInfo } from "./os-info.js";
-import { createElectronAppPaths, ensureAppDirectories } from "./paths.js";
+import {
+  configureElectronUserDataPath,
+  createElectronAppPaths,
+  ensureAppDirectories,
+} from "./paths.js";
 import { createElectronPermissionAdapter, openExternalUrl } from "./permissions.js";
 import { ElectronSafeStorageSecretStore } from "./secret-store.js";
-import { acquireSingleInstanceLock } from "./single-instance.js";
+import { acquireSingleInstanceLock, type SecondInstanceDetails } from "./single-instance.js";
 import { createElectronTrayAdapter, createNoopTrayAdapter } from "./tray.js";
 import type { PlatformAdapters } from "./types.js";
 import { ElectronAutoUpdaterAdapter, createNoopUpdaterAdapter } from "./updater.js";
 
 export interface CreateElectronPlatformAdaptersOptions {
   appSubdir?: string;
+  userDataDir?: string;
   clientVersion: string;
   trayIconPath?: string;
   trayTooltip?: string;
@@ -102,6 +115,9 @@ export function createElectronPlatformAdapters(
   const electronMod = getElectronModuleOrNull();
   if (!electronMod) {
     throw new Error("createElectronPlatformAdapters() requires an Electron main-process runtime.");
+  }
+  if (options.userDataDir) {
+    configureElectronUserDataPath(options.userDataDir, electronMod.app);
   }
   const info = getPlatformInfo();
   const paths = ensureAppDirectories(createElectronAppPaths(electronMod.app, options.appSubdir));
@@ -138,7 +154,7 @@ export function createElectronPlatformAdapters(
     permissions,
     updater,
     openExternalUrl: (url: string) => openExternalUrl(url, electronMod.shell),
-    acquireSingleInstanceLock: (onSecondInstance: () => void) =>
+    acquireSingleInstanceLock: (onSecondInstance: (details?: SecondInstanceDetails) => void) =>
       acquireSingleInstanceLock(onSecondInstance, electronMod.app),
   };
 }

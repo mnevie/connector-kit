@@ -27,3 +27,28 @@ export function requireElectronModule(): ElectronModule {
   }
   return mod;
 }
+
+export function isElectronRuntime(): boolean {
+  return getElectronModuleOrNull() !== null;
+}
+
+export async function whenElectronReady(): Promise<void> {
+  const mod = requireElectronModule();
+  await mod.app.whenReady();
+}
+
+export function exitElectronApp(code = 0): void {
+  const mod = getElectronModuleOrNull();
+  if (mod) {
+    mod.app.exit(code);
+    return;
+  }
+  process.exit(code);
+}
+
+export function quitElectronApp(): void {
+  const mod = getElectronModuleOrNull();
+  if (mod) {
+    mod.app.quit();
+  }
+}
