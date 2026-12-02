@@ -44,7 +44,10 @@ export class OAuthPkceTokenProvider implements TokenProvider {
   private readonly now: () => number;
   private inFlightRefresh: Promise<string> | null = null;
   private refreshAbortController: AbortController | null = null;
-  private pendingSave: Promise<void> | null = null;
+  private readonly abortedRefreshControllers = new WeakSet<AbortController>();
+  private secretMutexTail: Promise<void> = Promise.resolve();
+  private activeClears = 0;
+  private clearGeneration = 0;
   private credentialsEpoch = 0;
   private status: TokenProviderStatus = "signed_out";
 
@@ -56,6 +59,15 @@ export class OAuthPkceTokenProvider implements TokenProvider {
     this.secretKey = config.secretKey ?? OAUTH_CREDENTIALS_SECRET_KEY;
     this.refreshSkewMs = config.refreshSkewMs ?? 60_000;
     this.now = config.now ?? (() => Date.now());
+  }
+
+  private runWithSecretMutex<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.secretMutexTail.then(fn, fn);
+    this.secretMutexTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private async loadStored(): Promise<StoredOAuthCredentials | null> {
@@ -70,21 +82,40 @@ export class OAuthPkceTokenProvider implements TokenProvider {
     return parsed;
   }
 
-  private async saveStored(creds: StoredOAuthCredentials): Promise<void> {
-    const saveTask = this.config.secretStore.setSecret(this.secretKey, JSON.stringify(creds));
-    this.pendingSave = saveTask;
-    try {
-      await saveTask;
-    } finally {
-      if (this.pendingSave === saveTask) {
-        this.pendingSave = null;
-      }
+  abortPendingRefresh(): void {
+    const controller = this.refreshAbortController;
+    if (controller) {
+      this.abortedRefreshControllers.add(controller);
+      controller.abort();
+      this.refreshAbortController = null;
     }
+    this.inFlightRefresh = null;
+  }
+
+  async peekStoredAccessToken(): Promise<string | null> {
+    if (this.activeClears > 0) {
+      return null;
+    }
+    return await this.runWithSecretMutex(async () => {
+      if (this.activeClears > 0) {
+        return null;
+      }
+      try {
+        const creds = await this.loadStored();
+        if (this.activeClears > 0) {
+          return null;
+        }
+        return creds?.accessToken ?? null;
+      } catch {
+        return null;
+      }
+    });
   }
 
   async signIn(): Promise<StoredOAuthCredentials> {
     this.credentialsEpoch += 1;
     const signInEpoch = this.credentialsEpoch;
+    const signInClearGen = this.clearGeneration;
     const tokenRes = await startLoopbackOAuthSignIn({
       clientId: this.config.clientId,
       clientVersion: this.config.clientVersion,
@@ -99,7 +130,11 @@ export class OAuthPkceTokenProvider implements TokenProvider {
       fetchImpl: this.config.fetchImpl,
     });
 
-    if (signInEpoch !== this.credentialsEpoch) {
+    if (
+      signInEpoch !== this.credentialsEpoch ||
+      signInClearGen !== this.clearGeneration ||
+      this.activeClears > 0
+    ) {
       throw new OAuthAuthError({
         reason: "requires_reconnect",
         wipeRequired: false,
@@ -118,66 +153,160 @@ export class OAuthPkceTokenProvider implements TokenProvider {
       deviceKey: this.config.deviceKey,
       installationId: this.config.installationId,
     };
-    await this.saveStored(creds);
-    if (signInEpoch !== this.credentialsEpoch) {
+
+    await this.runWithSecretMutex(async () => {
+      if (
+        signInEpoch !== this.credentialsEpoch ||
+        signInClearGen !== this.clearGeneration ||
+        this.activeClears > 0
+      ) {
+        throw new OAuthAuthError({
+          reason: "requires_reconnect",
+          wipeRequired: false,
+          message: "OAuth credentials were cleared during sign-in.",
+        });
+      }
+      await this.config.secretStore.setSecret(this.secretKey, JSON.stringify(creds));
+      if (
+        signInEpoch !== this.credentialsEpoch ||
+        signInClearGen !== this.clearGeneration ||
+        this.activeClears > 0
+      ) {
+        throw new OAuthAuthError({
+          reason: "requires_reconnect",
+          wipeRequired: false,
+          message: "OAuth credentials were cleared during sign-in.",
+        });
+      }
+      this.status = "authenticated";
+    });
+
+    if (
+      signInEpoch !== this.credentialsEpoch ||
+      signInClearGen !== this.clearGeneration ||
+      this.activeClears > 0
+    ) {
       throw new OAuthAuthError({
         reason: "requires_reconnect",
         wipeRequired: false,
         message: "OAuth credentials were cleared during sign-in.",
       });
     }
-    this.status = "authenticated";
     await this.config.onAuthEvent?.({ type: "authenticated" });
     return creds;
   }
 
   async getStatus(): Promise<TokenProviderStatus> {
+    if (this.activeClears > 0) {
+      return "signed_out";
+    }
     if (this.status !== "signed_out") {
       return this.status;
     }
-    const epoch = this.credentialsEpoch;
-    const creds = await this.loadStored();
-    if (creds && epoch === this.credentialsEpoch) {
-      this.status = "authenticated";
-    }
-    return this.status;
+    return await this.runWithSecretMutex(async () => {
+      if (this.activeClears > 0) {
+        return "signed_out";
+      }
+      if (this.status !== "signed_out") {
+        return this.status;
+      }
+      const epoch = this.credentialsEpoch;
+      const clearGen = this.clearGeneration;
+      const creds = await this.loadStored();
+      if (
+        creds &&
+        epoch === this.credentialsEpoch &&
+        clearGen === this.clearGeneration &&
+        this.activeClears === 0
+      ) {
+        this.status = "authenticated";
+      }
+      return this.status;
+    });
   }
 
   async getAccessToken(): Promise<string> {
-    const epoch = this.credentialsEpoch;
-    const creds = await this.loadStored();
-    if (epoch !== this.credentialsEpoch) {
+    if (this.activeClears > 0) {
       throw new OAuthAuthError({
         reason: "missing_credentials",
         message: "Connector is not signed in.",
       });
     }
-    if (!creds) {
-      this.status = "signed_out";
-      throw new OAuthAuthError({
-        reason: "missing_credentials",
-        message: "Connector is not signed in.",
-      });
-    }
-    if (this.now() + this.refreshSkewMs < creds.expiresAtMs) {
-      this.status = "authenticated";
-      return creds.accessToken;
+    const cachedToken = await this.runWithSecretMutex(async () => {
+      if (this.activeClears > 0) {
+        throw new OAuthAuthError({
+          reason: "missing_credentials",
+          message: "Connector is not signed in.",
+        });
+      }
+      const epoch = this.credentialsEpoch;
+      const clearGen = this.clearGeneration;
+      const creds = await this.loadStored();
+      if (
+        epoch !== this.credentialsEpoch ||
+        clearGen !== this.clearGeneration ||
+        this.activeClears > 0
+      ) {
+        throw new OAuthAuthError({
+          reason: "missing_credentials",
+          message: "Connector is not signed in.",
+        });
+      }
+      if (!creds) {
+        this.status = "signed_out";
+        throw new OAuthAuthError({
+          reason: "missing_credentials",
+          message: "Connector is not signed in.",
+        });
+      }
+      if (this.now() + this.refreshSkewMs < creds.expiresAtMs) {
+        this.status = "authenticated";
+        return creds.accessToken;
+      }
+      return null;
+    });
+    if (cachedToken !== null) {
+      return cachedToken;
     }
     return await this.forceRefresh();
   }
 
   async forceRefresh(): Promise<string> {
+    if (this.activeClears > 0) {
+      throw new OAuthAuthError({
+        reason: "missing_credentials",
+        wipeRequired: false,
+        message: "OAuth credentials are being cleared.",
+      });
+    }
     if (this.inFlightRefresh) {
       return await this.inFlightRefresh;
     }
 
     const refreshEpoch = this.credentialsEpoch;
+    const refreshClearGen = this.clearGeneration;
     const abortController = new AbortController();
     this.refreshAbortController = abortController;
 
+    const isInvalidated = (): boolean =>
+      this.activeClears > 0 ||
+      refreshEpoch !== this.credentialsEpoch ||
+      refreshClearGen !== this.clearGeneration ||
+      this.abortedRefreshControllers.has(abortController) ||
+      abortController.signal.aborted;
+
     const refreshTask = (async () => {
-      const creds = await this.loadStored();
-      if (refreshEpoch !== this.credentialsEpoch) {
+      const creds = await this.runWithSecretMutex(async () => {
+        if (isInvalidated()) {
+          throw new OAuthAuthError({
+            reason: "requires_reconnect",
+            wipeRequired: false,
+            message: "OAuth credentials were cleared during token refresh.",
+          });
+        }
+        return await this.loadStored();
+      });
+      if (isInvalidated()) {
         throw new OAuthAuthError({
           reason: "requires_reconnect",
           wipeRequired: false,
@@ -202,7 +331,7 @@ export class OAuthPkceTokenProvider implements TokenProvider {
           signal: abortController.signal,
         });
 
-        if (refreshEpoch !== this.credentialsEpoch) {
+        if (isInvalidated()) {
           throw new OAuthAuthError({
             reason: "requires_reconnect",
             wipeRequired: false,
@@ -218,18 +347,35 @@ export class OAuthPkceTokenProvider implements TokenProvider {
           scope: refreshed.scope,
           tokenType: refreshed.tokenType,
         };
-        await this.saveStored(updated);
-        if (refreshEpoch !== this.credentialsEpoch) {
+        await this.runWithSecretMutex(async () => {
+          if (isInvalidated()) {
+            throw new OAuthAuthError({
+              reason: "requires_reconnect",
+              wipeRequired: false,
+              message: "OAuth credentials were cleared during token refresh.",
+            });
+          }
+          await this.config.secretStore.setSecret(this.secretKey, JSON.stringify(updated));
+          if (isInvalidated()) {
+            throw new OAuthAuthError({
+              reason: "requires_reconnect",
+              wipeRequired: false,
+              message: "OAuth credentials were cleared during token refresh.",
+            });
+          }
+          this.status = "authenticated";
+        });
+        if (isInvalidated()) {
           throw new OAuthAuthError({
             reason: "requires_reconnect",
             wipeRequired: false,
             message: "OAuth credentials were cleared during token refresh.",
           });
         }
-        this.status = "authenticated";
         await this.config.onAuthEvent?.({ type: "refreshed" });
         return updated.accessToken;
       } catch (err) {
+        const invalidated = isInvalidated();
         const authError =
           err instanceof OAuthAuthError
             ? err
@@ -240,7 +386,7 @@ export class OAuthPkceTokenProvider implements TokenProvider {
                 cause: err,
               });
 
-        if (refreshEpoch !== this.credentialsEpoch) {
+        if (invalidated) {
           throw authError;
         }
 
@@ -277,15 +423,19 @@ export class OAuthPkceTokenProvider implements TokenProvider {
   }
 
   async clearCredentials(): Promise<void> {
+    this.activeClears += 1;
+    this.clearGeneration += 1;
     this.credentialsEpoch += 1;
-    this.refreshAbortController?.abort();
-    this.refreshAbortController = null;
-    this.inFlightRefresh = null;
-    if (this.pendingSave) {
-      await this.pendingSave.catch(() => {});
-    }
-    await this.config.secretStore.deleteSecret(this.secretKey);
+    this.abortPendingRefresh();
     this.status = "signed_out";
+    try {
+      await this.runWithSecretMutex(async () => {
+        await this.config.secretStore.deleteSecret(this.secretKey);
+        this.status = "signed_out";
+      });
+    } finally {
+      this.activeClears -= 1;
+    }
     await this.config.onAuthEvent?.({ type: "signed_out" });
   }
 }
@@ -305,6 +455,8 @@ export class PersonalTokenProvider implements TokenProvider {
   private readonly secretKey: string;
   private readonly requirePrefix: boolean;
   private staticToken: string | null;
+  private secretMutexTail: Promise<void> = Promise.resolve();
+  private activeClears = 0;
 
   constructor(config: PersonalTokenProviderConfig) {
     this.secretStore = config.secretStore;
@@ -316,6 +468,15 @@ export class PersonalTokenProvider implements TokenProvider {
     } else {
       this.staticToken = null;
     }
+  }
+
+  private runWithSecretMutex<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.secretMutexTail.then(fn, fn);
+    this.secretMutexTail = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
   }
 
   private validateToken(token: string): string {
@@ -337,26 +498,73 @@ export class PersonalTokenProvider implements TokenProvider {
 
   async setToken(token: string): Promise<void> {
     const validated = this.validateToken(token);
-    if (this.secretStore) {
-      await this.secretStore.setSecret(this.secretKey, validated);
-    } else {
-      this.staticToken = validated;
+    await this.runWithSecretMutex(async () => {
+      if (this.secretStore) {
+        await this.secretStore.setSecret(this.secretKey, validated);
+      } else {
+        this.staticToken = validated;
+      }
+    });
+  }
+
+  async peekStoredAccessToken(): Promise<string | null> {
+    if (this.activeClears > 0) {
+      return null;
     }
+    return await this.runWithSecretMutex(async () => {
+      if (this.activeClears > 0) {
+        return null;
+      }
+      if (this.secretStore) {
+        try {
+          const stored = await this.secretStore.getSecret(this.secretKey);
+          if (this.activeClears > 0) {
+            return null;
+          }
+          if (stored) {
+            return this.validateToken(stored);
+          }
+        } catch {
+          return null;
+        }
+      }
+      return this.staticToken;
+    });
   }
 
   async getAccessToken(): Promise<string> {
-    if (this.secretStore) {
-      const stored = await this.secretStore.getSecret(this.secretKey);
-      if (stored) {
-        return this.validateToken(stored);
+    if (this.activeClears > 0) {
+      throw new OAuthAuthError({
+        reason: "missing_credentials",
+        message: "No personal connector token configured.",
+      });
+    }
+    return await this.runWithSecretMutex(async () => {
+      if (this.activeClears > 0) {
+        throw new OAuthAuthError({
+          reason: "missing_credentials",
+          message: "No personal connector token configured.",
+        });
       }
-    }
-    if (this.staticToken) {
-      return this.staticToken;
-    }
-    throw new OAuthAuthError({
-      reason: "missing_credentials",
-      message: "No personal connector token configured.",
+      if (this.secretStore) {
+        const stored = await this.secretStore.getSecret(this.secretKey);
+        if (this.activeClears > 0) {
+          throw new OAuthAuthError({
+            reason: "missing_credentials",
+            message: "No personal connector token configured.",
+          });
+        }
+        if (stored) {
+          return this.validateToken(stored);
+        }
+      }
+      if (this.staticToken) {
+        return this.staticToken;
+      }
+      throw new OAuthAuthError({
+        reason: "missing_credentials",
+        message: "No personal connector token configured.",
+      });
     });
   }
 
@@ -369,19 +577,38 @@ export class PersonalTokenProvider implements TokenProvider {
   }
 
   async getStatus(): Promise<TokenProviderStatus> {
-    if (this.secretStore) {
-      const stored = await this.secretStore.getSecret(this.secretKey);
-      if (stored) {
-        return "authenticated";
-      }
+    if (this.activeClears > 0) {
+      return "signed_out";
     }
-    return this.staticToken ? "authenticated" : "signed_out";
+    return await this.runWithSecretMutex(async () => {
+      if (this.activeClears > 0) {
+        return "signed_out";
+      }
+      if (this.secretStore) {
+        const stored = await this.secretStore.getSecret(this.secretKey);
+        if (this.activeClears > 0) {
+          return "signed_out";
+        }
+        if (stored) {
+          return "authenticated";
+        }
+      }
+      return this.staticToken ? "authenticated" : "signed_out";
+    });
   }
 
   async clearCredentials(): Promise<void> {
+    this.activeClears += 1;
     this.staticToken = null;
-    if (this.secretStore) {
-      await this.secretStore.deleteSecret(this.secretKey);
+    try {
+      await this.runWithSecretMutex(async () => {
+        if (this.secretStore) {
+          await this.secretStore.deleteSecret(this.secretKey);
+        }
+        this.staticToken = null;
+      });
+    } finally {
+      this.activeClears -= 1;
     }
   }
 }

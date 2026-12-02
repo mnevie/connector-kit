@@ -182,6 +182,35 @@ export function parseTokenEndpointError(
   });
 }
 
+function createAbortError(message = "The operation was aborted."): Error {
+  const err = new Error(message);
+  err.name = "AbortError";
+  return err;
+}
+
+async function raceWithAbortSignal<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) {
+    return await promise;
+  }
+  if (signal.aborted) {
+    throw createAbortError();
+  }
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(createAbortError());
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 async function parseJsonSafe(response: Response): Promise<Record<string, unknown> | null> {
   const text = await response.text();
   if (!text) {
@@ -287,8 +316,11 @@ export async function refreshOAuthAccessToken(options: {
   form.set("refresh_token", options.refreshToken);
   form.set("resource", options.resourceUrl ?? INGESTION_API_BASE_URL);
 
+  if (options.signal?.aborted) {
+    throw createAbortError();
+  }
   const fetchFn = options.fetchImpl ?? fetch;
-  const response = await fetchFn(`${normalizedBase}/oauth2/token`, {
+  const fetchPromise = fetchFn(`${normalizedBase}/oauth2/token`, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
@@ -297,8 +329,12 @@ export async function refreshOAuthAccessToken(options: {
     body: form.toString(),
     ...(options.signal ? { signal: options.signal } : {}),
   });
+  fetchPromise.catch(() => {});
+  const response = await raceWithAbortSignal(fetchPromise, options.signal);
 
-  const payload = await parseJsonSafe(response);
+  const payloadPromise = parseJsonSafe(response);
+  payloadPromise.catch(() => {});
+  const payload = await raceWithAbortSignal(payloadPromise, options.signal);
   if (!response.ok) {
     throw parseTokenEndpointError(response.status, payload);
   }

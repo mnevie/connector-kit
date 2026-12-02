@@ -17,7 +17,9 @@ export interface ErrorReactionHandlerOptions {
   executeWipe: (params: {
     reason: string;
     takeover: boolean;
+    captureToken?: boolean;
   }) => Promise<{ wiped: boolean; capturedToken: string | null }>;
+  isStopped?: () => boolean;
   onRequiresReconnect?: (params: { errorCode: string; reason: string }) => Promise<void> | void;
   onErrorRecorded?: (entry: { timestamp: string; error: unknown; httpStatus?: number }) => void;
   now?: () => number;
@@ -56,7 +58,11 @@ export class ErrorReactionHandler {
       }
 
       if (err.code === "installation_revoked" || err.code === "tenant_deleted") {
-        await this.options.executeWipe({ reason: err.code, takeover: false });
+        await this.options.executeWipe({
+          reason: err.code,
+          takeover: false,
+          captureToken: false,
+        });
         return {
           handled: true,
           action: "wiped",
@@ -66,7 +72,11 @@ export class ErrorReactionHandler {
       }
 
       if (err.code === "stale_generation") {
-        await this.options.executeWipe({ reason: "stale_generation", takeover: true });
+        await this.options.executeWipe({
+          reason: "stale_generation",
+          takeover: true,
+          captureToken: false,
+        });
         return {
           handled: true,
           action: "wiped",
@@ -76,10 +86,12 @@ export class ErrorReactionHandler {
       }
 
       if (err.code === "scope_missing") {
-        await this.options.onRequiresReconnect?.({
-          errorCode: "scope_missing",
-          reason: "scope_missing",
-        });
+        if (!this.options.isStopped?.()) {
+          await this.options.onRequiresReconnect?.({
+            errorCode: "scope_missing",
+            reason: "scope_missing",
+          });
+        }
         return {
           handled: true,
           action: "paused_requires_reconnect",
@@ -99,6 +111,7 @@ export class ErrorReactionHandler {
         await this.options.executeWipe({
           reason: err.reason,
           takeover: err.takeover,
+          captureToken: false,
         });
         return {
           handled: true,
@@ -117,10 +130,12 @@ export class ErrorReactionHandler {
         err.reason === "oauth_timeout"
       ) {
         const errorCode = sanitizeErrorCode(err);
-        await this.options.onRequiresReconnect?.({
-          errorCode,
-          reason: err.reason,
-        });
+        if (!this.options.isStopped?.()) {
+          await this.options.onRequiresReconnect?.({
+            errorCode,
+            reason: err.reason,
+          });
+        }
         return {
           handled: true,
           action: "paused_requires_reconnect",
@@ -133,14 +148,29 @@ export class ErrorReactionHandler {
   }
 
   private async handleUnauthenticated(): Promise<ErrorReactionResult> {
+    if (this.options.isStopped?.()) {
+      return {
+        handled: true,
+        action: "paused_requires_reconnect",
+        errorCode: "unauthenticated",
+      };
+    }
     try {
       await this.options.tokenProvider.forceRefresh();
       return { handled: true, action: "retry_once" };
     } catch (refreshErr) {
+      if (this.options.isStopped?.()) {
+        return {
+          handled: true,
+          action: "paused_requires_reconnect",
+          errorCode: "unauthenticated",
+        };
+      }
       if (refreshErr instanceof OAuthAuthError && refreshErr.wipeRequired) {
         await this.options.executeWipe({
           reason: refreshErr.reason,
           takeover: refreshErr.takeover,
+          captureToken: false,
         });
         return {
           handled: true,
@@ -150,10 +180,12 @@ export class ErrorReactionHandler {
         };
       }
       const errorCode = sanitizeErrorCode(refreshErr);
-      await this.options.onRequiresReconnect?.({
-        errorCode,
-        reason: "unauthenticated",
-      });
+      if (!this.options.isStopped?.()) {
+        await this.options.onRequiresReconnect?.({
+          errorCode,
+          reason: "unauthenticated",
+        });
+      }
       return {
         handled: true,
         action: "paused_requires_reconnect",

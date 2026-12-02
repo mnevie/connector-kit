@@ -19,7 +19,7 @@ import {
   type SpoolEventRow,
 } from "../storage/encrypted-db.js";
 import type { ErrorReactionHandler } from "./error-handler.js";
-import { isAbortError, isDatabaseClosedError, runInLoopScope } from "./loop-scope.js";
+import { isAbortError, isDatabaseClosedError } from "./runtime-errors.js";
 import type { MandatoryUpdateGate } from "./update-gate.js";
 
 export const DEFAULT_BASE_BACKOFF_MS = 1_000;
@@ -175,7 +175,7 @@ export class SpoolDrainer {
       return await this.inFlightDrain;
     }
 
-    const task = runInLoopScope(this, () => this.runDrainInternal());
+    const task = this.runDrainInternal();
     this.inFlightDrain = task;
     try {
       return await task;

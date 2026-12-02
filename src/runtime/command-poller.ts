@@ -6,7 +6,7 @@ import type {
 } from "@mnevie/ingestion-protocol";
 import { sanitizeErrorCode } from "../diagnostics/sanitizer.js";
 import type { ErrorReactionHandler } from "./error-handler.js";
-import { isAbortError, isDatabaseClosedError, runInLoopScope } from "./loop-scope.js";
+import { isAbortError, isDatabaseClosedError } from "./runtime-errors.js";
 import type { PolicySyncManager } from "./policy-sync.js";
 
 export const DEFAULT_COMMAND_POLL_INTERVAL_MS = 15_000;
@@ -30,6 +30,7 @@ export interface CommandInboxPollerOptions {
   executeWipe: (params: {
     reason: string;
     takeover: boolean;
+    captureToken?: boolean;
   }) => Promise<{ wiped: boolean; capturedToken: string | null }>;
   onPauseCapture: (reason: string) => Promise<void> | void;
   onConfigChanged?: (policy: InstallationPolicyResponse | null) => Promise<void> | void;
@@ -103,7 +104,7 @@ export class CommandInboxPoller {
       return await this.inFlightPoll;
     }
 
-    const task = runInLoopScope(this, () => this.runPollInternal());
+    const task = this.runPollInternal();
     this.inFlightPoll = task;
     try {
       return await task;
@@ -184,6 +185,9 @@ export class CommandInboxPoller {
     request: { outcome: "completed" | "failed"; errorCode?: string },
     tokenOverride: string | null,
   ): Promise<boolean> {
+    if (!tokenOverride && this.options.isStopped?.()) {
+      return false;
+    }
     try {
       if (tokenOverride) {
         const oneShotClient = new IngestionClient({
@@ -204,6 +208,12 @@ export class CommandInboxPoller {
       }
       return true;
     } catch (err) {
+      if (
+        this.options.isStopped?.() &&
+        (isAbortError(err) || isDatabaseClosedError(err))
+      ) {
+        return false;
+      }
       if (
         err instanceof IngestionApiClientError &&
         (err.status === 401 ||
@@ -285,6 +295,7 @@ export class CommandInboxPoller {
         const wipeResult = await this.options.executeWipe({
           reason: item.command,
           takeover: item.command === "takeover",
+          captureToken: true,
         });
         this.rememberProcessed(item.itemId);
         const tokenToUse = capturedToken ?? wipeResult.capturedToken;
@@ -306,7 +317,14 @@ export class CommandInboxPoller {
           { outcome: "failed", errorCode },
           capturedToken,
         );
-        this.options.onError?.(err);
+        if (
+          !(
+            this.options.isStopped?.() &&
+            (isAbortError(err) || isDatabaseClosedError(err))
+          )
+        ) {
+          this.options.onError?.(err);
+        }
         return {
           itemId: item.itemId,
           command: item.command,
@@ -322,7 +340,23 @@ export class CommandInboxPoller {
         await this.options.onPauseCapture("stop");
       } else if (item.command === "config_changed") {
         const policy = await this.options.policySync.refreshNow();
+        if (this.options.isStopped?.()) {
+          return {
+            itemId: item.itemId,
+            command: item.command,
+            outcome: "failed",
+            ackSent: false,
+          };
+        }
         await this.options.onConfigChanged?.(policy);
+      }
+      if (this.options.isStopped?.()) {
+        return {
+          itemId: item.itemId,
+          command: item.command,
+          outcome: "failed",
+          ackSent: false,
+        };
       }
       this.rememberProcessed(item.itemId);
       const ackSent = await this.completeNormalCommand(item, { outcome: "completed" });
@@ -333,12 +367,25 @@ export class CommandInboxPoller {
         ackSent,
       };
     } catch (err) {
+      if (
+        this.options.isStopped?.() &&
+        (isAbortError(err) || isDatabaseClosedError(err))
+      ) {
+        return {
+          itemId: item.itemId,
+          command: item.command,
+          outcome: "failed",
+          ackSent: false,
+        };
+      }
       const errorCode = sanitizeErrorCode(err);
       const ackSent = await this.completeNormalCommand(item, {
         outcome: "failed",
         errorCode,
       });
-      this.options.onError?.(err);
+      if (!this.options.isStopped?.()) {
+        this.options.onError?.(err);
+      }
       return {
         itemId: item.itemId,
         command: item.command,

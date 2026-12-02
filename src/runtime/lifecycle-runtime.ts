@@ -39,8 +39,7 @@ import {
   createAbortError,
   isAbortError,
   isDatabaseClosedError,
-  isInsideLoopScope,
-} from "./loop-scope.js";
+} from "./runtime-errors.js";
 import {
   DEFAULT_POLICY_POLL_INTERVAL_MS,
   PolicySyncManager,
@@ -175,7 +174,12 @@ export class ConnectorLifecycleRuntime {
     this.client = new IngestionClient({
       baseUrl: options.baseUrl,
       clientVersion: options.clientVersion,
-      getAccessToken: () => options.tokenProvider.getAccessToken(),
+      getAccessToken: () => {
+        if (this.isHalted()) {
+          throw createAbortError("Connector runtime is halted.");
+        }
+        return options.tokenProvider.getAccessToken();
+      },
       fetchImpl: this.createAbortableFetch(options.fetchImpl ?? fetch),
     });
 
@@ -195,6 +199,7 @@ export class ConnectorLifecycleRuntime {
       tokenProvider: options.tokenProvider,
       updateGate: this.updateGate,
       now: this.now,
+      isStopped: () => this.isHalted(),
       executeWipe: (params) => this.executeWipe(params),
       onRequiresReconnect: async ({ errorCode, reason }) => {
         if (this.isHalted()) {
@@ -346,6 +351,9 @@ export class ConnectorLifecycleRuntime {
       client: this.client,
       getActiveToken: async () => {
         try {
+          if (typeof options.tokenProvider.peekStoredAccessToken === "function") {
+            return await options.tokenProvider.peekStoredAccessToken();
+          }
           return await options.tokenProvider.getAccessToken();
         } catch {
           return null;
@@ -425,7 +433,7 @@ export class ConnectorLifecycleRuntime {
     if (this.options.shell) {
       let queuedEvents = 0;
       let queueAgeSec = 0;
-      if (!this.wiped) {
+      if (!this.wiping && !this.wiped && !this.store.isClosed()) {
         try {
           const metrics = this.store.getSpoolMetrics(this.now());
           queuedEvents = metrics.count;
@@ -451,7 +459,7 @@ export class ConnectorLifecycleRuntime {
   }
 
   private async syncShellQueueCounters(): Promise<void> {
-    if (!this.options.shell || this.wiped) {
+    if (!this.options.shell || this.wiping || this.wiped || this.store.isClosed()) {
       return;
     }
     try {
@@ -516,11 +524,14 @@ export class ConnectorLifecycleRuntime {
   }
 
   async resumeAfterReconnect(): Promise<void> {
-    if (this.wiped) {
+    if (this.wiping || this.wiped) {
       throw new Error("Cannot resume a wiped installation.");
     }
     this.authPaused = false;
     await this.updateStatusState("connected", null);
+    if (this.isHalted() || this.store.isClosed()) {
+      return;
+    }
     try {
       const meta = this.store.getInstallationMetadata();
       if (meta) {
@@ -532,7 +543,9 @@ export class ConnectorLifecycleRuntime {
     } catch {
       // Ignore metadata error if uninitialized.
     }
-    await this.drainNow();
+    if (!this.isHalted()) {
+      await this.drainNow();
+    }
   }
 
   enqueueEvent(
@@ -592,21 +605,38 @@ export class ConnectorLifecycleRuntime {
   async executeWipe(params: {
     reason: string;
     takeover: boolean;
+    captureToken?: boolean;
   }): Promise<{ wiped: boolean; capturedToken: string | null }> {
     if (this.wipePromise) {
       return await this.wipePromise;
     }
 
+    this.wiping = true;
+    this.stop();
+    this.tokenProvider.abortPendingRefresh?.();
+
     const task = (async () => {
-      this.wiping = true;
-      this.stop();
+      await Promise.resolve();
 
       let capturedToken: string | null = null;
-      try {
-        capturedToken = await this.tokenProvider.getAccessToken();
-      } catch {
-        capturedToken = null;
+      const shouldCaptureToken =
+        params.captureToken ??
+        (params.reason === "purge" ||
+          params.reason === "disconnect" ||
+          params.reason === "takeover");
+      if (shouldCaptureToken) {
+        try {
+          if (typeof this.tokenProvider.peekStoredAccessToken === "function") {
+            capturedToken = await this.tokenProvider.peekStoredAccessToken();
+          } else {
+            capturedToken = await this.tokenProvider.getAccessToken();
+          }
+        } catch {
+          capturedToken = null;
+        }
       }
+
+      await this.tokenProvider.clearCredentials().catch(() => {});
 
       try {
         await this.options.onProviderUnlink?.(params.reason);
@@ -615,24 +645,7 @@ export class ConnectorLifecycleRuntime {
         this.options.onError?.(err);
       }
 
-      // Allow all non-self in-flight loops to settle cleanly before closing/wiping SQLite.
-      const settlePromises: Promise<void>[] = [];
-      if (!isInsideLoopScope(this.drainer)) {
-        settlePromises.push(this.drainer.waitForIdle());
-      }
-      if (!isInsideLoopScope(this.heartbeatLoop)) {
-        settlePromises.push(this.heartbeatLoop.waitForIdle());
-      }
-      if (!isInsideLoopScope(this.policySync)) {
-        settlePromises.push(this.policySync.waitForIdle());
-      }
-      if (!isInsideLoopScope(this.commandPoller)) {
-        settlePromises.push(this.commandPoller.waitForIdle());
-      }
-      await Promise.allSettled(settlePromises);
-
       await this.store.wipeLocalState();
-      await this.tokenProvider.clearCredentials().catch(() => {});
 
       this.wiped = true;
       this.wiping = false;
@@ -662,7 +675,7 @@ export class ConnectorLifecycleRuntime {
       unrecoverableGap: false,
     };
 
-    if (!this.wiped) {
+    if (!this.wiping && !this.wiped && !this.store.isClosed()) {
       try {
         const meta = this.store.getInstallationMetadata();
         const policy = this.store.getPolicyCache()?.policy;

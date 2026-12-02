@@ -11,7 +11,7 @@ import {
   type EncryptedConnectorStore,
 } from "../storage/encrypted-db.js";
 import type { ErrorReactionHandler } from "./error-handler.js";
-import { isAbortError, isDatabaseClosedError, runInLoopScope } from "./loop-scope.js";
+import { isAbortError, isDatabaseClosedError } from "./runtime-errors.js";
 
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 
@@ -99,8 +99,8 @@ export class StatusHeartbeatLoop {
     overrideErrorCode?: string,
   ): Promise<InstallationStatusAckResponse | null> {
     const next = this.heartbeatChain.then(
-      () => runInLoopScope(this, () => this.runHeartbeatInternal(overrideStatus, overrideErrorCode)),
-      () => runInLoopScope(this, () => this.runHeartbeatInternal(overrideStatus, overrideErrorCode)),
+      () => this.runHeartbeatInternal(overrideStatus, overrideErrorCode),
+      () => this.runHeartbeatInternal(overrideStatus, overrideErrorCode),
     );
     this.heartbeatChain = next;
     return await next;
@@ -173,8 +173,11 @@ export class StatusHeartbeatLoop {
           queuedEvents: metrics.count,
           queueAgeSec: metrics.queueAgeSec,
         });
+        if (this.isHaltedOrClosed()) {
+          return null;
+        }
         await this.options.onAck?.(ack);
-        return ack;
+        return this.isHaltedOrClosed() ? null : ack;
       } catch (err) {
         if (
           this.isHaltedOrClosed() ||

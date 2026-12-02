@@ -2,7 +2,7 @@ import type { IngestionClient } from "@mnevie/ingestion-client";
 import type { InstallationPolicyResponse } from "@mnevie/ingestion-protocol";
 import type { EncryptedConnectorStore } from "../storage/encrypted-db.js";
 import type { ErrorReactionHandler } from "./error-handler.js";
-import { isAbortError, isDatabaseClosedError, runInLoopScope } from "./loop-scope.js";
+import { isAbortError, isDatabaseClosedError } from "./runtime-errors.js";
 import type { MandatoryUpdateGate } from "./update-gate.js";
 
 export const DEFAULT_POLICY_POLL_INTERVAL_MS = 300_000;
@@ -88,7 +88,7 @@ export class PolicySyncManager {
       return await this.inFlightSync;
     }
 
-    const task = runInLoopScope(this, () => this.runSyncInternal());
+    const task = this.runSyncInternal();
     this.inFlightSync = task;
     try {
       return await task;
@@ -107,7 +107,7 @@ export class PolicySyncManager {
   private async runSyncInternal(): Promise<PolicySyncResult> {
     if (this.isHaltedOrClosed()) {
       return {
-        policy: this.getCachedPolicy(),
+        policy: null,
         etag: null,
         notModified: true,
         halted: true,
@@ -161,6 +161,9 @@ export class PolicySyncManager {
               etag: res.etag ?? cached?.etag ?? null,
               notModified: true,
             });
+            if (this.isHaltedOrClosed()) {
+              return { policy: null, etag: null, notModified: true, halted: true };
+            }
           }
           return {
             policy: effectivePolicy,
@@ -199,6 +202,9 @@ export class PolicySyncManager {
           etag: res.etag,
           notModified: false,
         });
+        if (this.isHaltedOrClosed()) {
+          return { policy: null, etag: null, notModified: true, halted: true };
+        }
 
         return {
           policy: res.policy,

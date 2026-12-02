@@ -21,6 +21,7 @@ import {
   createConnectorShell,
   getPlatformInfo,
   openEncryptedDatabase,
+  type SecretStore,
 } from "../src/index.js";
 
 function makeMessage(id: string, text = "hello", occurredAtMs = 1_700_000_000_000): MessageCreatedEvent {
@@ -626,7 +627,7 @@ describe("ConnectorLifecycleRuntime (heartbeats, command inbox, error reactions 
         oauth_credentials_v1: JSON.stringify({
           accessToken: "expired_access",
           refreshToken: "rt_before_wipe",
-          expiresAtMs: nowMs + 600_000,
+          expiresAtMs: nowMs - 10_000,
           scope: [...INGESTION_SCOPES, "offline_access"].join(" "),
           tokenType: "Bearer",
           clientId: "mnevie-whatsapp-connector",
@@ -644,6 +645,7 @@ describe("ConnectorLifecycleRuntime (heartbeats, command inbox, error reactions 
       const refreshGate = new Promise<void>((resolve) => {
         releaseRefreshFetch = resolve;
       });
+      let refreshGateReleased = false;
 
       const oauthProvider = new OAuthPkceTokenProvider({
         clientId: "mnevie-whatsapp-connector",
@@ -676,15 +678,22 @@ describe("ConnectorLifecycleRuntime (heartbeats, command inbox, error reactions 
         now: () => nowMs,
       });
 
-      const refreshPromise = oauthProvider.forceRefresh();
+      const refreshSettledPromise = oauthProvider.forceRefresh().then(
+        (value) => ({ status: "fulfilled" as const, value }),
+        (reason) => ({ status: "rejected" as const, reason }),
+      );
       await refreshStarted;
 
       const wipeResult = await runtime.executeWipe({ reason: "purge", takeover: false });
+      expect(refreshGateReleased).toBe(false);
       expect(wipeResult.wiped).toBe(true);
+      expect(wipeResult.capturedToken).toBe("expired_access");
       expect(await secretStore.hasSecret("oauth_credentials_v1")).toBe(false);
+      expect(fs.existsSync(dbPath)).toBe(false);
 
+      refreshGateReleased = true;
       releaseRefreshFetch();
-      const [refreshSettled] = await Promise.allSettled([refreshPromise]);
+      const refreshSettled = await refreshSettledPromise;
       expect(refreshSettled.status).toBe("rejected");
       if (refreshSettled.status === "rejected") {
         expect(refreshSettled.reason).toBeInstanceOf(OAuthAuthError);
@@ -692,6 +701,588 @@ describe("ConnectorLifecycleRuntime (heartbeats, command inbox, error reactions 
       expect(await secretStore.hasSecret("oauth_credentials_v1")).toBe(false);
       expect(await oauthProvider.getStatus()).toBe("signed_out");
       expect(fs.existsSync(dbPath)).toBe(false);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not deadlock when commandPoller (config_changed) joins PolicySyncManager.inFlightSync that triggers executeWipe() (Scenario B)", async () => {
+    const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-scenario-b-"));
+    try {
+      const dbPath = path.join(tempDir, "scenario-b.db");
+      const secretStore = createInMemorySecretStore();
+      const store = await openEncryptedDatabase({ dbPath, secretStore });
+      const onErrors: unknown[] = [];
+      let configChangedCalls = 0;
+      let completeCalls = 0;
+
+      let policyStarted!: () => void;
+      const policyStartedPromise = new Promise<void>((resolve) => {
+        policyStarted = resolve;
+      });
+      let releasePolicy!: () => void;
+      const policyGate = new Promise<void>((resolve) => {
+        releasePolicy = resolve;
+      });
+
+      const runtime = new ConnectorLifecycleRuntime({
+        appId: "com.mnevie.scenariob",
+        clientVersion: "0.1.0",
+        baseUrl: "https://ingest.mnevie.test/v1",
+        store,
+        tokenProvider: new PersonalTokenProvider({
+          token: "tok_scenariob",
+          secretStore,
+          requireMneviePrefix: false,
+        }),
+        updater: createNoopUpdaterAdapter(),
+        onConfigChanged: () => {
+          configChangedCalls += 1;
+        },
+        onError: (err) => {
+          onErrors.push(err);
+        },
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith("/connector/installation")) {
+            policyStarted();
+            await policyGate;
+            return new Response(
+              JSON.stringify({
+                error: { code: "installation_revoked", message: "Revoked" },
+              }),
+              { status: 403, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (url.endsWith("/connector/inbox:lease")) {
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    itemId: "00000000-0000-4000-8000-000000000010",
+                    command: "config_changed",
+                    leaseToken: "lease_b",
+                    leasedUntil: new Date(Date.now() + 60_000).toISOString(),
+                    issuedAt: new Date().toISOString(),
+                    generation: 1,
+                    payload: {},
+                  },
+                ],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (url.includes(":complete")) {
+            completeCalls += 1;
+            return new Response(
+              JSON.stringify({
+                itemId: "00000000-0000-4000-8000-000000000010",
+                status: "completed",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+
+      const syncPromise = runtime.syncPolicyNow();
+      await policyStartedPromise;
+      const pollPromise = runtime.pollCommandsNow();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      releasePolicy();
+
+      const settled = await Promise.race([
+        Promise.all([syncPromise, pollPromise]).then((res) => ({ timedOut: false as const, res })),
+        new Promise<{ timedOut: true }>((resolve) =>
+          setTimeout(() => resolve({ timedOut: true }), 1_000),
+        ),
+      ]);
+
+      expect(settled.timedOut).toBe(false);
+      if (!settled.timedOut) {
+        expect(settled.res[0].halted).toBe(true);
+      }
+      expect(runtime.isWiped()).toBe(true);
+      expect(fs.existsSync(dbPath)).toBe(false);
+      expect(configChangedCalls).toBe(0);
+      expect(completeCalls).toBe(0);
+      expect(onErrors).toEqual([]);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not deadlock on concurrent dual executeWipe() across drainer + commandPoller and heartbeat 401 -> takeover (Scenario C)", async () => {
+    const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-scenario-c-"));
+    try {
+      // Subcase C1: drainer hits 403 and enters executeWipe() while commandPoller leased purge and joins executeWipe().
+      const dbPath1 = path.join(tempDir, "scenario-c1.db");
+      const backing1 = createInMemorySecretStore({
+        personal_token_v1: "tok_c1",
+      });
+      let delayGetCount = 0;
+      let tokenPeekEntered!: () => void;
+      const tokenPeekEnteredPromise = new Promise<void>((resolve) => {
+        tokenPeekEntered = resolve;
+      });
+      let releaseTokenPeek!: () => void;
+      const tokenPeekGate = new Promise<void>((resolve) => {
+        releaseTokenPeek = resolve;
+      });
+      const slowSecretStore1: SecretStore = {
+        setSecret: (k, v) => backing1.setSecret(k, v),
+        hasSecret: (k) => backing1.hasSecret(k),
+        deleteSecret: (k) => backing1.deleteSecret(k),
+        clearAll: () => backing1.clearAll(),
+        getSecret: async (k) => {
+          if (k === "personal_token_v1") {
+            delayGetCount += 1;
+            if (delayGetCount === 2) {
+              // Second getSecret comes from commandPoller's getActiveToken() right before executeWipe().
+              tokenPeekEntered();
+              await tokenPeekGate;
+            }
+          }
+          return await backing1.getSecret(k);
+        },
+      };
+
+      const store1 = await openEncryptedDatabase({ dbPath: dbPath1, secretStore: slowSecretStore1 });
+      const runtime1 = new ConnectorLifecycleRuntime({
+        appId: "com.mnevie.scenarioc1",
+        clientVersion: "0.1.0",
+        baseUrl: "https://ingest.mnevie.test/v1",
+        store: store1,
+        tokenProvider: new PersonalTokenProvider({
+          secretStore: slowSecretStore1,
+          requireMneviePrefix: false,
+        }),
+        updater: createNoopUpdaterAdapter(),
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith("/ingest/events")) {
+            return new Response(
+              JSON.stringify({ error: { code: "installation_revoked", message: "Revoked" } }),
+              { status: 403, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (url.endsWith("/connector/inbox:lease")) {
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    itemId: "00000000-0000-4000-8000-000000000020",
+                    command: "purge",
+                    leaseToken: "lease_c1",
+                    leasedUntil: new Date(Date.now() + 60_000).toISOString(),
+                    issuedAt: new Date().toISOString(),
+                    generation: 1,
+                    payload: {},
+                  },
+                ],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (url.includes(":complete")) {
+            return new Response(
+              JSON.stringify({
+                itemId: "00000000-0000-4000-8000-000000000020",
+                status: "completed",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+
+      runtime1.enqueueEvent(makeMessage("evt_c1", "concurrent wipe"));
+      const pollPromise = runtime1.pollCommandsNow();
+      await tokenPeekEnteredPromise;
+      const drainPromise = runtime1.drainNow();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      releaseTokenPeek();
+
+      const c1Settled = await Promise.race([
+        Promise.all([drainPromise, pollPromise]).then(() => ({ timedOut: false as const })),
+        new Promise<{ timedOut: true }>((resolve) =>
+          setTimeout(() => resolve({ timedOut: true }), 1_000),
+        ),
+      ]);
+      expect(c1Settled.timedOut).toBe(false);
+      expect(runtime1.isWiped()).toBe(true);
+      expect(fs.existsSync(dbPath1)).toBe(false);
+
+      // Subcase C2: heartbeat hits 401 -> forceRefresh() -> stale_generation_takeover while drainer enters executeWipe() first.
+      const nowMs = 1_700_000_000_000;
+      const dbPath2 = path.join(tempDir, "scenario-c2.db");
+      const sec2 = createInMemorySecretStore({
+        oauth_credentials_v1: JSON.stringify({
+          accessToken: "valid_access",
+          refreshToken: "rt_c2",
+          expiresAtMs: nowMs + 600_000,
+          scope: [...INGESTION_SCOPES, "offline_access"].join(" "),
+          tokenType: "Bearer",
+          clientId: "mnevie-whatsapp-connector",
+          resourceUrl: "https://ingest.mnevie.test/v1",
+          deviceKey: "dev_c2",
+        }),
+      });
+      const store2 = await openEncryptedDatabase({ dbPath: dbPath2, secretStore: sec2, now: () => nowMs });
+      let refreshEntered!: () => void;
+      const refreshEnteredPromise = new Promise<void>((resolve) => {
+        refreshEntered = resolve;
+      });
+      let releaseRefresh!: () => void;
+      const refreshGate = new Promise<void>((resolve) => {
+        releaseRefresh = resolve;
+      });
+
+      const oauth2 = new OAuthPkceTokenProvider({
+        clientId: "mnevie-whatsapp-connector",
+        clientVersion: "0.1.0",
+        deviceKey: "dev_c2",
+        secretStore: sec2,
+        now: () => nowMs,
+        fetchImpl: async () => {
+          refreshEntered();
+          await refreshGate;
+          return new Response(
+            JSON.stringify({
+              error: "invalid_grant",
+              error_description: "stale_generation_takeover",
+            }),
+            { status: 400, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      });
+
+      const runtime2 = new ConnectorLifecycleRuntime({
+        appId: "com.mnevie.scenarioc2",
+        clientVersion: "0.1.0",
+        baseUrl: "https://ingest.mnevie.test/v1",
+        store: store2,
+        tokenProvider: oauth2,
+        updater: createNoopUpdaterAdapter(),
+        now: () => nowMs,
+        fetchImpl: async (input) => {
+          const url = String(input);
+          if (url.endsWith("/connector/installation/status")) {
+            return new Response(
+              JSON.stringify({ error: { code: "unauthenticated", message: "Expired" } }),
+              { status: 401, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (url.endsWith("/ingest/events")) {
+            return new Response(
+              JSON.stringify({ error: { code: "installation_revoked", message: "Revoked" } }),
+              { status: 403, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+
+      runtime2.enqueueEvent(makeMessage("evt_c2", "takeover race"));
+      const hbPromise = runtime2.sendHeartbeatNow();
+      await refreshEnteredPromise;
+      const drain2Promise = runtime2.drainNow();
+      releaseRefresh();
+
+      const c2Settled = await Promise.race([
+        Promise.all([hbPromise, drain2Promise]).then(() => ({ timedOut: false as const })),
+        new Promise<{ timedOut: true }>((resolve) =>
+          setTimeout(() => resolve({ timedOut: true }), 1_000),
+        ),
+      ]);
+      expect(c2Settled.timedOut).toBe(false);
+      expect(runtime2.isWiped()).toBe(true);
+      expect(fs.existsSync(dbPath2)).toBe(false);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("wipes immediately without blocking on expired/within-skew OAuth refresh and supports onWipeRequired -> executeWipe() without self-deadlock (Challenge 3)", async () => {
+    const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-challenge-3-"));
+    try {
+      const nowMs = 1_700_000_000_000;
+
+      // 1. Expired token with AbortSignal-respecting stalled /oauth2/token fetch + executeWipe("purge").
+      const dbPath1 = path.join(tempDir, "c3-abort-respect.db");
+      const sec1 = createInMemorySecretStore({
+        oauth_credentials_v1: JSON.stringify({
+          accessToken: "expired_access",
+          refreshToken: "rt_1",
+          expiresAtMs: nowMs - 10_000,
+          scope: [...INGESTION_SCOPES, "offline_access"].join(" "),
+          tokenType: "Bearer",
+          clientId: "mnevie-whatsapp-connector",
+          resourceUrl: "https://ingest.mnevie.test/v1",
+          deviceKey: "dev_c3_1",
+        }),
+      });
+      const store1 = await openEncryptedDatabase({ dbPath: dbPath1, secretStore: sec1, now: () => nowMs });
+      let signalAborted = false;
+      let refreshCalls1 = 0;
+      let refreshEntered1!: () => void;
+      const refreshEnteredPromise1 = new Promise<void>((resolve) => {
+        refreshEntered1 = resolve;
+      });
+      const oauth1 = new OAuthPkceTokenProvider({
+        clientId: "mnevie-whatsapp-connector",
+        clientVersion: "0.1.0",
+        deviceKey: "dev_c3_1",
+        secretStore: sec1,
+        now: () => nowMs,
+        fetchImpl: (_input, init) => {
+          refreshCalls1 += 1;
+          refreshEntered1();
+          return new Promise<Response>((_resolve, reject) => {
+            if (init?.signal?.aborted) {
+              signalAborted = true;
+              const err = new Error("Aborted");
+              err.name = "AbortError";
+              reject(err);
+              return;
+            }
+            init?.signal?.addEventListener(
+              "abort",
+              () => {
+                signalAborted = true;
+                const err = new Error("Aborted");
+                err.name = "AbortError";
+                reject(err);
+              },
+              { once: true },
+            );
+          });
+        },
+      });
+      const runtime1 = new ConnectorLifecycleRuntime({
+        appId: "com.mnevie.c3.1",
+        clientVersion: "0.1.0",
+        baseUrl: "https://ingest.mnevie.test/v1",
+        store: store1,
+        tokenProvider: oauth1,
+        updater: createNoopUpdaterAdapter(),
+        now: () => nowMs,
+      });
+
+      const refreshSettled1 = oauth1.forceRefresh().then(
+        (v) => ({ status: "fulfilled" as const, v }),
+        (r) => ({ status: "rejected" as const, r }),
+      );
+      await refreshEnteredPromise1;
+      const wipeRace1 = await Promise.race([
+        runtime1.executeWipe({ reason: "purge", takeover: false }),
+        new Promise<never>((_r, reject) => setTimeout(() => reject(new Error("TIMEOUT")), 500)),
+      ]);
+      expect(wipeRace1).toEqual({ wiped: true, capturedToken: "expired_access" });
+      expect(signalAborted).toBe(true);
+      expect(refreshCalls1).toBe(1);
+      expect(await sec1.hasSecret("oauth_credentials_v1")).toBe(false);
+      expect(fs.existsSync(dbPath1)).toBe(false);
+      expect(await oauth1.getStatus()).toBe("signed_out");
+      expect((await refreshSettled1).status).toBe("rejected");
+
+      // 2. CommandInboxPoller leasing purge when stored token is expired at execution time makes 0 /oauth2/token calls and sends :complete.
+      const dbPath2 = path.join(tempDir, "c3-poller-purge.db");
+      let pollerNowMs = nowMs;
+      const sec2 = createInMemorySecretStore({
+        oauth_credentials_v1: JSON.stringify({
+          accessToken: "expired_snapshot_tok",
+          refreshToken: "rt_2",
+          expiresAtMs: nowMs + 120_000,
+          scope: [...INGESTION_SCOPES, "offline_access"].join(" "),
+          tokenType: "Bearer",
+          clientId: "mnevie-whatsapp-connector",
+          resourceUrl: "https://ingest.mnevie.test/v1",
+          deviceKey: "dev_c3_2",
+        }),
+      });
+      const store2 = await openEncryptedDatabase({ dbPath: dbPath2, secretStore: sec2, now: () => pollerNowMs });
+      let refreshCalls2 = 0;
+      const completeHeaders: string[] = [];
+      const oauth2 = new OAuthPkceTokenProvider({
+        clientId: "mnevie-whatsapp-connector",
+        clientVersion: "0.1.0",
+        deviceKey: "dev_c3_2",
+        secretStore: sec2,
+        now: () => pollerNowMs,
+        fetchImpl: async () => {
+          refreshCalls2 += 1;
+          throw new Error("Unexpected /oauth2/token call during purge");
+        },
+      });
+      const runtime2 = new ConnectorLifecycleRuntime({
+        appId: "com.mnevie.c3.2",
+        clientVersion: "0.1.0",
+        baseUrl: "https://ingest.mnevie.test/v1",
+        store: store2,
+        tokenProvider: oauth2,
+        updater: createNoopUpdaterAdapter(),
+        now: () => pollerNowMs,
+        fetchImpl: async (input, init) => {
+          const url = String(input);
+          if (url.endsWith("/connector/inbox:lease")) {
+            // Advance clock so stored token is expired before executeCommand("purge") runs.
+            pollerNowMs += 150_000;
+            return new Response(
+              JSON.stringify({
+                items: [
+                  {
+                    itemId: "00000000-0000-4000-8000-000000000030",
+                    command: "purge",
+                    leaseToken: "lease_c3_2",
+                    leasedUntil: new Date(pollerNowMs + 60_000).toISOString(),
+                    issuedAt: new Date(pollerNowMs).toISOString(),
+                    generation: 1,
+                    payload: {},
+                  },
+                ],
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          if (url.includes(":complete")) {
+            completeHeaders.push(new Headers(init?.headers).get("authorization") ?? "");
+            return new Response(
+              JSON.stringify({
+                itemId: "00000000-0000-4000-8000-000000000030",
+                status: "completed",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      const pollRes2 = await runtime2.pollCommandsNow();
+      expect(refreshCalls2).toBe(0);
+      expect(pollRes2).toEqual([
+        {
+          itemId: "00000000-0000-4000-8000-000000000030",
+          command: "purge",
+          outcome: "completed",
+          ackSent: true,
+        },
+      ]);
+      expect(completeHeaders).toEqual(["Bearer expired_snapshot_tok"]);
+      expect(runtime2.isWiped()).toBe(true);
+      expect(fs.existsSync(dbPath2)).toBe(false);
+
+      // 3. Within-skew token during executeWipe("installation_revoked") makes 0 /oauth2/token calls.
+      const dbPath3 = path.join(tempDir, "c3-skew-revoked.db");
+      const sec3 = createInMemorySecretStore({
+        oauth_credentials_v1: JSON.stringify({
+          accessToken: "skew_access",
+          refreshToken: "rt_3",
+          expiresAtMs: nowMs + 30_000,
+          scope: [...INGESTION_SCOPES, "offline_access"].join(" "),
+          tokenType: "Bearer",
+          clientId: "mnevie-whatsapp-connector",
+          resourceUrl: "https://ingest.mnevie.test/v1",
+          deviceKey: "dev_c3_3",
+        }),
+      });
+      const store3 = await openEncryptedDatabase({ dbPath: dbPath3, secretStore: sec3, now: () => nowMs });
+      let refreshCalls3 = 0;
+      const oauth3 = new OAuthPkceTokenProvider({
+        clientId: "mnevie-whatsapp-connector",
+        clientVersion: "0.1.0",
+        deviceKey: "dev_c3_3",
+        secretStore: sec3,
+        now: () => nowMs,
+        fetchImpl: async () => {
+          refreshCalls3 += 1;
+          throw new Error("Unexpected /oauth2/token call");
+        },
+      });
+      const runtime3 = new ConnectorLifecycleRuntime({
+        appId: "com.mnevie.c3.3",
+        clientVersion: "0.1.0",
+        baseUrl: "https://ingest.mnevie.test/v1",
+        store: store3,
+        tokenProvider: oauth3,
+        updater: createNoopUpdaterAdapter(),
+        now: () => nowMs,
+      });
+      const wipe3 = await runtime3.executeWipe({ reason: "installation_revoked", takeover: false });
+      expect(refreshCalls3).toBe(0);
+      expect(wipe3).toEqual({ wiped: true, capturedToken: null });
+      expect(runtime3.isWiped()).toBe(true);
+      expect(await sec3.hasSecret("oauth_credentials_v1")).toBe(false);
+      expect(fs.existsSync(dbPath3)).toBe(false);
+
+      // 4. onWipeRequired wired directly to runtime.executeWipe() succeeds without self-deadlock.
+      for (const trigger of ["heartbeat_401", "direct_force_refresh"] as const) {
+        const dbPath4 = path.join(tempDir, `c3-onwipe-${trigger}.db`);
+        const sec4 = createInMemorySecretStore({
+          oauth_credentials_v1: JSON.stringify({
+            accessToken: "expired_4",
+            refreshToken: "rt_4",
+            expiresAtMs: nowMs - 10_000,
+            scope: [...INGESTION_SCOPES, "offline_access"].join(" "),
+            tokenType: "Bearer",
+            clientId: "mnevie-whatsapp-connector",
+            resourceUrl: "https://ingest.mnevie.test/v1",
+            deviceKey: "dev_c3_4",
+          }),
+        });
+        const store4 = await openEncryptedDatabase({ dbPath: dbPath4, secretStore: sec4, now: () => nowMs });
+        const runtimeRef: { current?: ConnectorLifecycleRuntime } = {};
+        const oauth4 = new OAuthPkceTokenProvider({
+          clientId: "mnevie-whatsapp-connector",
+          clientVersion: "0.1.0",
+          deviceKey: "dev_c3_4",
+          secretStore: sec4,
+          now: () => nowMs,
+          onWipeRequired: async (err) => {
+            await runtimeRef.current?.executeWipe({ reason: err.reason, takeover: err.takeover });
+          },
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({
+                error: "invalid_grant",
+                error_description: "stale_generation_takeover",
+              }),
+              { status: 400, headers: { "Content-Type": "application/json" } },
+            ),
+        });
+        const runtime4 = new ConnectorLifecycleRuntime({
+          appId: "com.mnevie.c3.4",
+          clientVersion: "0.1.0",
+          baseUrl: "https://ingest.mnevie.test/v1",
+          store: store4,
+          tokenProvider: oauth4,
+          updater: createNoopUpdaterAdapter(),
+          now: () => nowMs,
+          fetchImpl: async () =>
+            new Response(
+              JSON.stringify({ error: { code: "unauthenticated", message: "Expired" } }),
+              { status: 401, headers: { "Content-Type": "application/json" } },
+            ),
+        });
+        runtimeRef.current = runtime4;
+
+        await Promise.race([
+          trigger === "heartbeat_401"
+            ? runtime4.sendHeartbeatNow()
+            : oauth4.forceRefresh().catch((err) => {
+                expect(err).toBeInstanceOf(OAuthAuthError);
+              }),
+          new Promise<never>((_r, reject) => setTimeout(() => reject(new Error("TIMEOUT")), 500)),
+        ]);
+
+        expect(runtime4.isWiped()).toBe(true);
+        expect(runtime4.getStatus()).toBe("takeover_displaced");
+        expect(fs.existsSync(dbPath4)).toBe(false);
+        expect(await sec4.hasSecret("oauth_credentials_v1")).toBe(false);
+        expect(await oauth4.getStatus()).toBe("signed_out");
+      }
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }

@@ -29,6 +29,8 @@ export interface AuthLifecycleEvent {
 export interface TokenProvider {
   readonly mode: TokenProviderMode;
   getAccessToken(): Promise<string>;
+  peekStoredAccessToken?(): Promise<string | null>;
+  abortPendingRefresh?(): void;
   forceRefresh(): Promise<string>;
   getStatus(): Promise<TokenProviderStatus>;
   clearCredentials(): Promise<void>;
