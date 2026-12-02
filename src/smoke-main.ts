@@ -134,6 +134,19 @@ async function runMultiInstanceElectronSmoke(): Promise<void> {
     resolveSecondInstance = resolve;
   });
 
+  let resolveQuitCommand!: () => void;
+  const quitCommandReceived = new Promise<void>((resolve) => {
+    resolveQuitCommand = resolve;
+  });
+
+  process.stdin.setEncoding("utf8");
+  process.stdin.on("data", (chunk: string) => {
+    if (chunk.includes("quit")) {
+      resolveQuitCommand();
+    }
+  });
+  process.stdin.resume();
+
   const lock = acquireSingleInstanceLock(() => {
     console.log(JSON.stringify({ event: "second_instance_received" }));
     resolveSecondInstance();
@@ -147,7 +160,7 @@ async function runMultiInstanceElectronSmoke(): Promise<void> {
   }
 
   const timeout = setTimeout(() => {
-    console.error("Multi-instance Electron smoke timed out waiting for second-instance");
+    console.error("Multi-instance Electron smoke timed out waiting for second-instance/quit");
     lock.release();
     app.exit(1);
   }, 25_000);
@@ -156,6 +169,7 @@ async function runMultiInstanceElectronSmoke(): Promise<void> {
     await app.whenReady();
     console.log(JSON.stringify({ event: "primary_ready", acquired: true }));
     await secondInstanceSeen;
+    await quitCommandReceived;
 
     const smokeProfileDir = path.join(userDataDir, "smoke-wipe-check");
     fs.mkdirSync(smokeProfileDir, { recursive: true, mode: 0o700 });

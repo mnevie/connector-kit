@@ -148,6 +148,11 @@ async function runMultiInstanceElectronSmoke() {
       `Expected secondary_rejected event, got: ${secondaryStdout}`,
     );
 
+    // Only signal primary to wipe and exit AFTER secondary has cleanly exited with acquired=false
+    // so Windows ProcessSingleton never mistakes primary exit for a crash and promotes secondary.
+    primaryChild.stdin.write("quit\n");
+    primaryChild.stdin.end();
+
     const primaryExitCode = await new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         reject(
