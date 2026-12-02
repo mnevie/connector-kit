@@ -142,6 +142,7 @@ async function runMultiInstanceElectronSmoke(): Promise<void> {
   if (!lock.acquired) {
     console.log(JSON.stringify({ event: "secondary_rejected", acquired: false }));
     app.exit(0);
+    setTimeout(() => process.exit(0), 200).unref?.();
     return;
   }
 

@@ -61,13 +61,17 @@ async function runMultiInstanceElectronSmoke() {
     MNEVIE_SMOKE_USER_DATA_DIR: userDataDir,
   };
   delete sharedEnv.MNEVIE_ELECTRON_SMOKE;
+  const electronArgs = [entryPath, "--disable-gpu", `--user-data-dir=${userDataDir}`];
 
   let primaryChild = null;
+  let secondaryChild = null;
   try {
     let primaryStdout = "";
     let primaryStderr = "";
+    let secondaryStdout = "";
+    let secondaryStderr = "";
 
-    primaryChild = spawn(electronPath, [entryPath, "--disable-gpu"], {
+    primaryChild = spawn(electronPath, electronArgs, {
       cwd: root,
       shell: false,
       env: sharedEnv,
@@ -103,25 +107,45 @@ async function runMultiInstanceElectronSmoke() {
       });
     });
 
-    const secondaryRes = spawnSync(electronPath, [entryPath, "--disable-gpu"], {
+    secondaryChild = spawn(electronPath, electronArgs, {
       cwd: root,
-      encoding: "utf8",
       shell: false,
-      timeout: 20_000,
       env: sharedEnv,
     });
-    if (secondaryRes.error) {
-      throw secondaryRes.error;
-    }
+    secondaryChild.stdout.on("data", (chunk) => {
+      secondaryStdout += chunk.toString("utf8");
+    });
+    secondaryChild.stderr.on("data", (chunk) => {
+      secondaryStderr += chunk.toString("utf8");
+    });
+
+    const secondaryExitCode = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(
+          new Error(
+            `Timed out waiting for secondary Electron instance exit.\nsecondary stdout:\n${secondaryStdout}\nsecondary stderr:\n${secondaryStderr}\nprimary stdout:\n${primaryStdout}\nprimary stderr:\n${primaryStderr}`,
+          ),
+        );
+      }, 20_000);
+      secondaryChild.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      secondaryChild.once("exit", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+
     assert.equal(
-      secondaryRes.status,
+      secondaryExitCode,
       0,
-      `Expected secondary instance to exit 0, got ${secondaryRes.status}\nstdout:\n${secondaryRes.stdout}\nstderr:\n${secondaryRes.stderr}`,
+      `Expected secondary instance to exit 0, got ${secondaryExitCode}\nstdout:\n${secondaryStdout}\nstderr:\n${secondaryStderr}`,
     );
-    const secondaryEvents = parseJsonLines(secondaryRes.stdout);
+    const secondaryEvents = parseJsonLines(secondaryStdout);
     assert.ok(
       secondaryEvents.some((evt) => evt.event === "secondary_rejected" && evt.acquired === false),
-      `Expected secondary_rejected event, got: ${secondaryRes.stdout}`,
+      `Expected secondary_rejected event, got: ${secondaryStdout}`,
     );
 
     const primaryExitCode = await new Promise((resolve, reject) => {
@@ -154,6 +178,9 @@ async function runMultiInstanceElectronSmoke() {
     assert.equal(wipedEvt.sqliteWrongKeyRejected, true);
     console.log(`Electron multi-instance lock + safeStorage + wipe smoke passed: ${JSON.stringify(wipedEvt)}`);
   } finally {
+    if (secondaryChild && secondaryChild.exitCode === null) {
+      secondaryChild.kill("SIGTERM");
+    }
     if (primaryChild && primaryChild.exitCode === null) {
       primaryChild.kill("SIGTERM");
     }
