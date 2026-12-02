@@ -278,6 +278,7 @@ export async function refreshOAuthAccessToken(options: {
   refreshToken: string;
   resourceUrl?: string;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
 }): Promise<OAuthTokenResponse> {
   const normalizedBase = normalizeAuthBaseUrl(options.authBaseUrl);
   const form = new URLSearchParams();
@@ -294,6 +295,7 @@ export async function refreshOAuthAccessToken(options: {
       Accept: "application/json",
     },
     body: form.toString(),
+    ...(options.signal ? { signal: options.signal } : {}),
   });
 
   const payload = await parseJsonSafe(response);

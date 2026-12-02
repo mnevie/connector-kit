@@ -9,6 +9,7 @@ import {
   MAX_EVENTS_PER_BATCH,
   type IngestEvent,
   type IngestEventsBatchResponse,
+  type InstallationPolicyResponse,
 } from "@mnevie/ingestion-protocol";
 import { sanitizeErrorCode, type SanitizedReceiptSummary } from "../diagnostics/sanitizer.js";
 import {
@@ -18,6 +19,7 @@ import {
   type SpoolEventRow,
 } from "../storage/encrypted-db.js";
 import type { ErrorReactionHandler } from "./error-handler.js";
+import { isAbortError, isDatabaseClosedError, runInLoopScope } from "./loop-scope.js";
 import type { MandatoryUpdateGate } from "./update-gate.js";
 
 export const DEFAULT_BASE_BACKOFF_MS = 1_000;
@@ -83,7 +85,7 @@ type BatchSendOutcome =
     }
   | {
       kind: "blocked";
-      blockedBy: Exclude<DrainBlockedReason, "empty" | "paused">;
+      blockedBy: Exclude<DrainBlockedReason, "empty">;
       drained: number;
       quarantined: number;
       nextAttemptAtMs?: number;
@@ -124,6 +126,9 @@ export class SpoolDrainer {
         return;
       }
       void this.drainOnce().catch((err) => {
+        if (this.isHaltedOrClosed() || isAbortError(err) || isDatabaseClosedError(err)) {
+          return;
+        }
         this.options.onError?.(err);
       });
     }, this.drainIntervalMs);
@@ -137,9 +142,19 @@ export class SpoolDrainer {
     }
   }
 
+  async waitForIdle(): Promise<void> {
+    if (this.inFlightDrain) {
+      await this.inFlightDrain.catch(() => {});
+    }
+  }
+
+  private isHaltedOrClosed(): boolean {
+    return Boolean(this.options.isStopped?.() || this.options.store.isClosed?.());
+  }
+
   private shouldPause(): boolean {
     return Boolean(
-      this.options.isStopped?.() ||
+      this.isHaltedOrClosed() ||
         this.options.isPaused?.() ||
         this.options.updateGate.isIngestionPaused(),
     );
@@ -160,12 +175,14 @@ export class SpoolDrainer {
       return await this.inFlightDrain;
     }
 
-    const task = this.runDrainInternal();
+    const task = runInLoopScope(this, () => this.runDrainInternal());
     this.inFlightDrain = task;
     try {
       return await task;
     } finally {
-      this.inFlightDrain = null;
+      if (this.inFlightDrain === task) {
+        this.inFlightDrain = null;
+      }
     }
   }
 
@@ -174,11 +191,18 @@ export class SpoolDrainer {
       return { drained: 0, quarantined: 0, blockedBy: "paused", receipts: [] };
     }
 
-    this.options.store.evictSpool({
-      maxAgeMs: this.maxSpoolAgeMs,
-      maxBytes: this.maxSpoolBytes,
-      nowMs: this.now(),
-    });
+    try {
+      this.options.store.evictSpool({
+        maxAgeMs: this.maxSpoolAgeMs,
+        maxBytes: this.maxSpoolBytes,
+        nowMs: this.now(),
+      });
+    } catch (err) {
+      if (isDatabaseClosedError(err) && this.isHaltedOrClosed()) {
+        return { drained: 0, quarantined: 0, blockedBy: "paused", receipts: [] };
+      }
+      throw err;
+    }
 
     let totalDrained = 0;
     let totalQuarantined = 0;
@@ -186,23 +210,39 @@ export class SpoolDrainer {
 
     while (!this.shouldPause()) {
       const nowMs = this.now();
-      const cachedPolicy = this.options.store.getPolicyCache()?.policy;
-      const maxEvents = Math.max(
-        1,
-        Math.min(
-          MAX_EVENTS_PER_BATCH,
-          cachedPolicy?.limits.maxEventsPerBatch ?? MAX_EVENTS_PER_BATCH,
-        ),
-      );
+      let cachedPolicy: InstallationPolicyResponse | undefined;
+      let maxEvents = MAX_EVENTS_PER_BATCH;
+      let rows: SpoolEventRow[];
+      try {
+        cachedPolicy = this.options.store.getPolicyCache()?.policy;
+        maxEvents = Math.max(
+          1,
+          Math.min(
+            MAX_EVENTS_PER_BATCH,
+            cachedPolicy?.limits.maxEventsPerBatch ?? MAX_EVENTS_PER_BATCH,
+          ),
+        );
+        // Strict FIFO: always inspect from the absolute head (lowest seq) without skipping.
+        rows = this.options.store.peekHeadSpoolEvents(maxEvents);
+      } catch (err) {
+        if (isDatabaseClosedError(err) && this.isHaltedOrClosed()) {
+          return {
+            drained: totalDrained,
+            quarantined: totalQuarantined,
+            blockedBy: "paused",
+            receipts: allReceipts,
+          };
+        }
+        throw err;
+      }
+
       const maxBytes = Math.max(
         1,
         Math.min(MAX_BATCH_BYTES, cachedPolicy?.limits.maxBatchBytes ?? MAX_BATCH_BYTES),
       );
 
-      // Strict FIFO: always inspect from the absolute head (lowest seq) without skipping.
-      const rows = this.options.store.peekHeadSpoolEvents(maxEvents);
       if (rows.length === 0) {
-        if (totalDrained > 0) {
+        if (totalDrained > 0 && !this.isHaltedOrClosed()) {
           await this.options.onStatusHint?.("connected");
         }
         return {
@@ -285,19 +325,29 @@ export class SpoolDrainer {
     reasonCode: string,
     markUnrecoverableGap = false,
   ): Promise<void> {
-    if (rows.length === 0) {
+    if (rows.length === 0 || this.isHaltedOrClosed()) {
       return;
     }
     const sanitizedReason = sanitizeErrorCode(reasonCode);
-    this.options.store.moveSpoolEventsToQuarantine(
-      rows.map((row) => ({
-        seq: row.seq,
-        sourceEventId: row.sourceEventId,
-        reasonCode: sanitizedReason,
-        payloadJson: row.payloadJson,
-      })),
-      { nowMs: this.now(), markUnrecoverableGap },
-    );
+    try {
+      this.options.store.moveSpoolEventsToQuarantine(
+        rows.map((row) => ({
+          seq: row.seq,
+          sourceEventId: row.sourceEventId,
+          reasonCode: sanitizedReason,
+          payloadJson: row.payloadJson,
+        })),
+        { nowMs: this.now(), markUnrecoverableGap },
+      );
+    } catch (err) {
+      if (isDatabaseClosedError(err) && this.isHaltedOrClosed()) {
+        return;
+      }
+      throw err;
+    }
+    if (this.isHaltedOrClosed()) {
+      return;
+    }
     await this.options.onQuarantined?.(
       rows.map((row) => ({
         sourceEventId: row.sourceEventId,
@@ -322,16 +372,30 @@ export class SpoolDrainer {
     if (slice.length === 0) {
       return { kind: "continue", drained: 0, quarantined: 0, receipts: [] };
     }
+    if (this.isHaltedOrClosed()) {
+      return { kind: "blocked", blockedBy: "paused", drained: 0, quarantined: 0, receipts: [] };
+    }
     if (this.shouldPause()) {
       return { kind: "blocked", blockedBy: "error_reaction", drained: 0, quarantined: 0, receipts: [] };
     }
 
     try {
       const response = await this.options.client.ingestEvents(slice.map((entry) => entry.event));
+      if (this.isHaltedOrClosed()) {
+        return { kind: "blocked", blockedBy: "paused", drained: 0, quarantined: 0, receipts: [] };
+      }
       const seqs = slice.map((entry) => entry.row.seq);
-      const delivered = this.options.store.markSpoolBatchDelivered(seqs);
+      let delivered = 0;
+      try {
+        delivered = this.options.store.markSpoolBatchDelivered(seqs);
+      } catch (err) {
+        if (isDatabaseClosedError(err) && this.isHaltedOrClosed()) {
+          return { kind: "blocked", blockedBy: "paused", drained: 0, quarantined: 0, receipts: [] };
+        }
+        throw err;
+      }
       const receipts = this.toSanitizedReceipts(response);
-      if (receipts.length > 0) {
+      if (receipts.length > 0 && !this.isHaltedOrClosed()) {
         await this.options.onReceipts?.(receipts);
       }
       return {
@@ -341,10 +405,18 @@ export class SpoolDrainer {
         receipts,
       };
     } catch (err) {
+      if (
+        this.isHaltedOrClosed() ||
+        (isAbortError(err) && this.options.isStopped?.()) ||
+        (isDatabaseClosedError(err) && this.isHaltedOrClosed())
+      ) {
+        return { kind: "blocked", blockedBy: "paused", drained: 0, quarantined: 0, receipts: [] };
+      }
+
       if (this.options.errorHandler) {
         const reaction = await this.options.errorHandler.handleError(err);
         if (reaction.handled) {
-          if (reaction.action === "retry_once" && !retriedAuth) {
+          if (reaction.action === "retry_once" && !retriedAuth && !this.isHaltedOrClosed()) {
             return await this.sendBatchWithRecovery(slice, true);
           }
           return {
@@ -354,6 +426,9 @@ export class SpoolDrainer {
             quarantined: 0,
             receipts: [],
           };
+        }
+        if (this.isHaltedOrClosed()) {
+          return { kind: "blocked", blockedBy: "paused", drained: 0, quarantined: 0, receipts: [] };
         }
       }
 
@@ -437,15 +512,27 @@ export class SpoolDrainer {
         }
 
         if (err.status === 429 || err.code === "rate_limited") {
+          if (this.isHaltedOrClosed()) {
+            return { kind: "blocked", blockedBy: "paused", drained: 0, quarantined: 0, receipts: [] };
+          }
           const nowMs = this.now();
           const delayMs = this.computeBackoffDelayMs(slice[0]!.row.attempts, err.retryAfterSec);
           const nextAttemptAtMs = nowMs + delayMs;
-          this.options.store.markSpoolBatchFailed(
-            slice.map((entry) => entry.row.seq),
-            nextAttemptAtMs,
-            "rate_limited",
-          );
-          await this.options.onStatusHint?.("reconnecting", "rate_limited");
+          try {
+            this.options.store.markSpoolBatchFailed(
+              slice.map((entry) => entry.row.seq),
+              nextAttemptAtMs,
+              "rate_limited",
+            );
+          } catch (dbErr) {
+            if (isDatabaseClosedError(dbErr) && this.isHaltedOrClosed()) {
+              return { kind: "blocked", blockedBy: "paused", drained: 0, quarantined: 0, receipts: [] };
+            }
+            throw dbErr;
+          }
+          if (!this.isHaltedOrClosed()) {
+            await this.options.onStatusHint?.("reconnecting", "rate_limited");
+          }
           return {
             kind: "blocked",
             blockedBy: "rate_limited",
@@ -457,17 +544,30 @@ export class SpoolDrainer {
         }
       }
 
+      if (this.isHaltedOrClosed()) {
+        return { kind: "blocked", blockedBy: "paused", drained: 0, quarantined: 0, receipts: [] };
+      }
+
       // 5xx or transient network/sleep error -> jittered exponential backoff preserving FIFO order.
       const nowMs = this.now();
       const errorCode = sanitizeErrorCode(err);
       const delayMs = this.computeBackoffDelayMs(slice[0]!.row.attempts);
       const nextAttemptAtMs = nowMs + delayMs;
-      this.options.store.markSpoolBatchFailed(
-        slice.map((entry) => entry.row.seq),
-        nextAttemptAtMs,
-        errorCode,
-      );
-      await this.options.onStatusHint?.("reconnecting", errorCode);
+      try {
+        this.options.store.markSpoolBatchFailed(
+          slice.map((entry) => entry.row.seq),
+          nextAttemptAtMs,
+          errorCode,
+        );
+      } catch (dbErr) {
+        if (isDatabaseClosedError(dbErr) && this.isHaltedOrClosed()) {
+          return { kind: "blocked", blockedBy: "paused", drained: 0, quarantined: 0, receipts: [] };
+        }
+        throw dbErr;
+      }
+      if (!this.isHaltedOrClosed()) {
+        await this.options.onStatusHint?.("reconnecting", errorCode);
+      }
       return {
         kind: "blocked",
         blockedBy: "backoff",

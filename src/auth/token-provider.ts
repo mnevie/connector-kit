@@ -43,6 +43,9 @@ export class OAuthPkceTokenProvider implements TokenProvider {
   private readonly refreshSkewMs: number;
   private readonly now: () => number;
   private inFlightRefresh: Promise<string> | null = null;
+  private refreshAbortController: AbortController | null = null;
+  private pendingSave: Promise<void> | null = null;
+  private credentialsEpoch = 0;
   private status: TokenProviderStatus = "signed_out";
 
   constructor(config: OAuthPkceTokenProviderConfig) {
@@ -68,10 +71,20 @@ export class OAuthPkceTokenProvider implements TokenProvider {
   }
 
   private async saveStored(creds: StoredOAuthCredentials): Promise<void> {
-    await this.config.secretStore.setSecret(this.secretKey, JSON.stringify(creds));
+    const saveTask = this.config.secretStore.setSecret(this.secretKey, JSON.stringify(creds));
+    this.pendingSave = saveTask;
+    try {
+      await saveTask;
+    } finally {
+      if (this.pendingSave === saveTask) {
+        this.pendingSave = null;
+      }
+    }
   }
 
   async signIn(): Promise<StoredOAuthCredentials> {
+    this.credentialsEpoch += 1;
+    const signInEpoch = this.credentialsEpoch;
     const tokenRes = await startLoopbackOAuthSignIn({
       clientId: this.config.clientId,
       clientVersion: this.config.clientVersion,
@@ -86,6 +99,14 @@ export class OAuthPkceTokenProvider implements TokenProvider {
       fetchImpl: this.config.fetchImpl,
     });
 
+    if (signInEpoch !== this.credentialsEpoch) {
+      throw new OAuthAuthError({
+        reason: "requires_reconnect",
+        wipeRequired: false,
+        message: "OAuth credentials were cleared during sign-in.",
+      });
+    }
+
     const creds: StoredOAuthCredentials = {
       accessToken: tokenRes.accessToken,
       refreshToken: tokenRes.refreshToken,
@@ -98,6 +119,13 @@ export class OAuthPkceTokenProvider implements TokenProvider {
       installationId: this.config.installationId,
     };
     await this.saveStored(creds);
+    if (signInEpoch !== this.credentialsEpoch) {
+      throw new OAuthAuthError({
+        reason: "requires_reconnect",
+        wipeRequired: false,
+        message: "OAuth credentials were cleared during sign-in.",
+      });
+    }
     this.status = "authenticated";
     await this.config.onAuthEvent?.({ type: "authenticated" });
     return creds;
@@ -107,15 +135,23 @@ export class OAuthPkceTokenProvider implements TokenProvider {
     if (this.status !== "signed_out") {
       return this.status;
     }
+    const epoch = this.credentialsEpoch;
     const creds = await this.loadStored();
-    if (creds) {
+    if (creds && epoch === this.credentialsEpoch) {
       this.status = "authenticated";
     }
     return this.status;
   }
 
   async getAccessToken(): Promise<string> {
+    const epoch = this.credentialsEpoch;
     const creds = await this.loadStored();
+    if (epoch !== this.credentialsEpoch) {
+      throw new OAuthAuthError({
+        reason: "missing_credentials",
+        message: "Connector is not signed in.",
+      });
+    }
     if (!creds) {
       this.status = "signed_out";
       throw new OAuthAuthError({
@@ -135,8 +171,19 @@ export class OAuthPkceTokenProvider implements TokenProvider {
       return await this.inFlightRefresh;
     }
 
+    const refreshEpoch = this.credentialsEpoch;
+    const abortController = new AbortController();
+    this.refreshAbortController = abortController;
+
     const refreshTask = (async () => {
       const creds = await this.loadStored();
+      if (refreshEpoch !== this.credentialsEpoch) {
+        throw new OAuthAuthError({
+          reason: "requires_reconnect",
+          wipeRequired: false,
+          message: "OAuth credentials were cleared during token refresh.",
+        });
+      }
       if (!creds) {
         this.status = "signed_out";
         throw new OAuthAuthError({
@@ -152,7 +199,16 @@ export class OAuthPkceTokenProvider implements TokenProvider {
           refreshToken: creds.refreshToken,
           resourceUrl: creds.resourceUrl,
           fetchImpl: this.config.fetchImpl,
+          signal: abortController.signal,
         });
+
+        if (refreshEpoch !== this.credentialsEpoch) {
+          throw new OAuthAuthError({
+            reason: "requires_reconnect",
+            wipeRequired: false,
+            message: "OAuth credentials were cleared during token refresh.",
+          });
+        }
 
         const updated: StoredOAuthCredentials = {
           ...creds,
@@ -163,6 +219,13 @@ export class OAuthPkceTokenProvider implements TokenProvider {
           tokenType: refreshed.tokenType,
         };
         await this.saveStored(updated);
+        if (refreshEpoch !== this.credentialsEpoch) {
+          throw new OAuthAuthError({
+            reason: "requires_reconnect",
+            wipeRequired: false,
+            message: "OAuth credentials were cleared during token refresh.",
+          });
+        }
         this.status = "authenticated";
         await this.config.onAuthEvent?.({ type: "refreshed" });
         return updated.accessToken;
@@ -176,6 +239,10 @@ export class OAuthPkceTokenProvider implements TokenProvider {
                 wipeRequired: false,
                 cause: err,
               });
+
+        if (refreshEpoch !== this.credentialsEpoch) {
+          throw authError;
+        }
 
         if (authError.wipeRequired) {
           this.status = authError.takeover ? "takeover_displaced" : "revoked";
@@ -200,11 +267,23 @@ export class OAuthPkceTokenProvider implements TokenProvider {
     try {
       return await refreshTask;
     } finally {
-      this.inFlightRefresh = null;
+      if (this.inFlightRefresh === refreshTask) {
+        this.inFlightRefresh = null;
+      }
+      if (this.refreshAbortController === abortController) {
+        this.refreshAbortController = null;
+      }
     }
   }
 
   async clearCredentials(): Promise<void> {
+    this.credentialsEpoch += 1;
+    this.refreshAbortController?.abort();
+    this.refreshAbortController = null;
+    this.inFlightRefresh = null;
+    if (this.pendingSave) {
+      await this.pendingSave.catch(() => {});
+    }
     await this.config.secretStore.deleteSecret(this.secretKey);
     this.status = "signed_out";
     await this.config.onAuthEvent?.({ type: "signed_out" });

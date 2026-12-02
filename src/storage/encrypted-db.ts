@@ -377,6 +377,10 @@ export class EncryptedConnectorStore {
     return store;
   }
 
+  isClosed(): boolean {
+    return !this.db || !this.db.open;
+  }
+
   private requireDb(): Database.Database {
     if (!this.db || !this.db.open) {
       throw new EncryptedDatabaseError("database_closed", "EncryptedConnectorStore is closed.");

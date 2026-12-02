@@ -11,6 +11,7 @@ import {
   type EncryptedConnectorStore,
 } from "../storage/encrypted-db.js";
 import type { ErrorReactionHandler } from "./error-handler.js";
+import { isAbortError, isDatabaseClosedError, runInLoopScope } from "./loop-scope.js";
 
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 60_000;
 
@@ -65,10 +66,13 @@ export class StatusHeartbeatLoop {
       return;
     }
     this.timer = setInterval(() => {
-      if (this.options.isStopped?.()) {
+      if (this.isHaltedOrClosed()) {
         return;
       }
       void this.sendHeartbeatNow().catch((err) => {
+        if (this.isHaltedOrClosed() || isAbortError(err) || isDatabaseClosedError(err)) {
+          return;
+        }
         this.options.onError?.(err);
       });
     }, this.heartbeatIntervalMs);
@@ -82,13 +86,21 @@ export class StatusHeartbeatLoop {
     }
   }
 
+  async waitForIdle(): Promise<void> {
+    await this.heartbeatChain.catch(() => {});
+  }
+
+  private isHaltedOrClosed(): boolean {
+    return Boolean(this.options.isStopped?.() || this.options.store.isClosed?.());
+  }
+
   async sendHeartbeatNow(
     overrideStatus?: InstallationStatus,
     overrideErrorCode?: string,
   ): Promise<InstallationStatusAckResponse | null> {
     const next = this.heartbeatChain.then(
-      () => this.runHeartbeatInternal(overrideStatus, overrideErrorCode),
-      () => this.runHeartbeatInternal(overrideStatus, overrideErrorCode),
+      () => runInLoopScope(this, () => this.runHeartbeatInternal(overrideStatus, overrideErrorCode)),
+      () => runInLoopScope(this, () => this.runHeartbeatInternal(overrideStatus, overrideErrorCode)),
     );
     this.heartbeatChain = next;
     return await next;
@@ -98,17 +110,25 @@ export class StatusHeartbeatLoop {
     overrideStatus?: InstallationStatus,
     overrideErrorCode?: string,
   ): Promise<InstallationStatusAckResponse | null> {
-    if (this.options.isStopped?.()) {
+    if (this.isHaltedOrClosed()) {
       return null;
     }
 
     const nowMs = this.now();
-    this.options.store.evictSpool({
-      maxAgeMs: this.maxSpoolAgeMs,
-      maxBytes: this.maxSpoolBytes,
-      nowMs,
-    });
-    const metrics = this.options.store.getSpoolMetrics(nowMs);
+    let metrics: ReturnType<EncryptedConnectorStore["getSpoolMetrics"]>;
+    try {
+      this.options.store.evictSpool({
+        maxAgeMs: this.maxSpoolAgeMs,
+        maxBytes: this.maxSpoolBytes,
+        nowMs,
+      });
+      metrics = this.options.store.getSpoolMetrics(nowMs);
+    } catch (err) {
+      if (isDatabaseClosedError(err) && this.isHaltedOrClosed()) {
+        return null;
+      }
+      throw err;
+    }
     const status =
       overrideStatus ?? mapShellStatusToInstallationStatus(this.options.getStatus());
 
@@ -120,6 +140,9 @@ export class StatusHeartbeatLoop {
 
     let retriedAuth = false;
     while (true) {
+      if (this.isHaltedOrClosed()) {
+        return null;
+      }
       try {
         const ack = await this.options.client.updateStatus({
           status,
@@ -131,7 +154,21 @@ export class StatusHeartbeatLoop {
           unrecoverableGap: metrics.unrecoverableGap,
         });
 
-        this.options.store.markSpoolTelemetryReported(nowMs);
+        if (this.isHaltedOrClosed()) {
+          return null;
+        }
+
+        try {
+          this.options.store.markSpoolTelemetryReported(nowMs);
+        } catch (dbErr) {
+          if (isDatabaseClosedError(dbErr) && this.isHaltedOrClosed()) {
+            return null;
+          }
+          throw dbErr;
+        }
+        if (this.isHaltedOrClosed()) {
+          return null;
+        }
         await this.options.shell?.setState({
           queuedEvents: metrics.count,
           queueAgeSec: metrics.queueAgeSec,
@@ -139,13 +176,23 @@ export class StatusHeartbeatLoop {
         await this.options.onAck?.(ack);
         return ack;
       } catch (err) {
+        if (
+          this.isHaltedOrClosed() ||
+          (isAbortError(err) && this.options.isStopped?.()) ||
+          (isDatabaseClosedError(err) && this.isHaltedOrClosed())
+        ) {
+          return null;
+        }
         if (this.options.errorHandler) {
           const reaction = await this.options.errorHandler.handleError(err);
           if (reaction.handled) {
-            if (reaction.action === "retry_once" && !retriedAuth) {
+            if (reaction.action === "retry_once" && !retriedAuth && !this.isHaltedOrClosed()) {
               retriedAuth = true;
               continue;
             }
+            return null;
+          }
+          if (this.isHaltedOrClosed()) {
             return null;
           }
         }

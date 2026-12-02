@@ -36,6 +36,12 @@ import {
   StatusHeartbeatLoop,
 } from "./heartbeat-loop.js";
 import {
+  createAbortError,
+  isAbortError,
+  isDatabaseClosedError,
+  isInsideLoopScope,
+} from "./loop-scope.js";
+import {
   DEFAULT_POLICY_POLL_INTERVAL_MS,
   PolicySyncManager,
   type PolicySyncResult,
@@ -90,6 +96,41 @@ export type EnqueueLifecycleEventResult =
       reason: EventFilterDropReason;
     };
 
+function combineAbortSignals(a: AbortSignal, b: AbortSignal): AbortSignal {
+  if (typeof AbortSignal.any === "function") {
+    return AbortSignal.any([a, b]);
+  }
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  if (a.aborted || b.aborted) {
+    controller.abort();
+    return controller.signal;
+  }
+  a.addEventListener("abort", onAbort, { once: true });
+  b.addEventListener("abort", onAbort, { once: true });
+  return controller.signal;
+}
+
+async function raceWithAbortSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    throw createAbortError();
+  }
+  let onAbort: (() => void) | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(createAbortError());
+        signal.addEventListener("abort", onAbort, { once: true });
+      }),
+    ]);
+  } finally {
+    if (onAbort) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
 export class ConnectorLifecycleRuntime {
   readonly store: EncryptedConnectorStore;
   readonly tokenProvider: TokenProvider;
@@ -118,6 +159,7 @@ export class ConnectorLifecycleRuntime {
   private authPaused = false;
   private capturePaused = false;
   private capturePauseReason: "stop" | "capture_disabled" | null = null;
+  private wiping = false;
   private wiped = false;
   private wipePromise: Promise<{ wiped: boolean; capturedToken: string | null }> | null = null;
   private abortController = new AbortController();
@@ -134,14 +176,14 @@ export class ConnectorLifecycleRuntime {
       baseUrl: options.baseUrl,
       clientVersion: options.clientVersion,
       getAccessToken: () => options.tokenProvider.getAccessToken(),
-      fetchImpl: options.fetchImpl,
+      fetchImpl: this.createAbortableFetch(options.fetchImpl ?? fetch),
     });
 
     this.updateGate = new MandatoryUpdateGate({
       currentClientVersion: options.clientVersion,
       updater: options.updater,
       onStateChange: async (gateState) => {
-        if (gateState.updateRequired) {
+        if (gateState.updateRequired && !this.isHalted()) {
           await this.updateStatusState("update_required", "connector_too_old", {
             requiredMinClientVersion: gateState.requiredMinClientVersion,
           });
@@ -155,8 +197,11 @@ export class ConnectorLifecycleRuntime {
       now: this.now,
       executeWipe: (params) => this.executeWipe(params),
       onRequiresReconnect: async ({ errorCode, reason }) => {
+        if (this.isHalted()) {
+          return;
+        }
         this.authPaused = true;
-        if (!this.wiped) {
+        if (!this.wiped && !this.store.isClosed()) {
           try {
             const meta = this.store.getInstallationMetadata();
             if (meta) {
@@ -173,6 +218,12 @@ export class ConnectorLifecycleRuntime {
         await options.onRequiresReconnect?.({ errorCode, reason });
       },
       onErrorRecorded: (entry) => {
+        if (
+          this.isHalted() &&
+          (isAbortError(entry.error) || isDatabaseClosedError(entry.error))
+        ) {
+          return;
+        }
         this.recordError(entry);
       },
     });
@@ -186,6 +237,9 @@ export class ConnectorLifecycleRuntime {
       isStopped: () => this.isHalted(),
       isPaused: () => this.authPaused || this.updateGate.isIngestionPaused(),
       onPolicyApplied: async (policy) => {
+        if (this.isHalted()) {
+          return;
+        }
         if (!policy.captureEnabled) {
           this.capturePaused = true;
           this.capturePauseReason = "capture_disabled";
@@ -204,6 +258,9 @@ export class ConnectorLifecycleRuntime {
         }
       },
       onError: (err) => {
+        if (this.isHalted() && (isAbortError(err) || isDatabaseClosedError(err))) {
+          return;
+        }
         this.recordError({
           timestamp: new Date(this.now()).toISOString(),
           error: err,
@@ -236,6 +293,9 @@ export class ConnectorLifecycleRuntime {
         }
       },
       onReceipts: async (receipts) => {
+        if (this.isHalted()) {
+          return;
+        }
         this.recentReceipts.push(...receipts);
         if (this.recentReceipts.length > 50) {
           this.recentReceipts.splice(0, this.recentReceipts.length - 50);
@@ -243,6 +303,9 @@ export class ConnectorLifecycleRuntime {
         await this.syncShellQueueCounters();
       },
       onError: (err) => {
+        if (this.isHalted() && (isAbortError(err) || isDatabaseClosedError(err))) {
+          return;
+        }
         this.recordError({
           timestamp: new Date(this.now()).toISOString(),
           error: err,
@@ -265,6 +328,9 @@ export class ConnectorLifecycleRuntime {
       getLastError: () => this.lastError,
       isStopped: () => this.isHalted(),
       onError: (err) => {
+        if (this.isHalted() && (isAbortError(err) || isDatabaseClosedError(err))) {
+          return;
+        }
         this.recordError({
           timestamp: new Date(this.now()).toISOString(),
           error: err,
@@ -288,18 +354,27 @@ export class ConnectorLifecycleRuntime {
       policySync: this.policySync,
       executeWipe: (params) => this.executeWipe(params),
       onPauseCapture: async (reason) => {
+        if (this.isHalted()) {
+          return;
+        }
         this.capturePaused = true;
         this.capturePauseReason = reason === "capture_disabled" ? "capture_disabled" : "stop";
         await this.updateStatusState("paused", reason);
         await options.onPauseCapture?.(reason);
       },
       onConfigChanged: async (policy) => {
+        if (this.isHalted()) {
+          return;
+        }
         await options.onConfigChanged?.(policy);
       },
       errorHandler: this.errorHandler,
       pollIntervalMs: options.commandPollIntervalMs ?? DEFAULT_COMMAND_POLL_INTERVAL_MS,
       isStopped: () => this.isHalted(),
       onError: (err) => {
+        if (this.isHalted() && (isAbortError(err) || isDatabaseClosedError(err))) {
+          return;
+        }
         this.recordError({
           timestamp: new Date(this.now()).toISOString(),
           error: err,
@@ -309,8 +384,23 @@ export class ConnectorLifecycleRuntime {
     });
   }
 
+  private createAbortableFetch(baseFetch: typeof fetch): typeof fetch {
+    return async (input, init) => {
+      const runtimeSignal = this.abortController.signal;
+      if (runtimeSignal.aborted) {
+        throw createAbortError();
+      }
+      const combinedSignal = init?.signal
+        ? combineAbortSignals(init.signal, runtimeSignal)
+        : runtimeSignal;
+      const fetchPromise = baseFetch(input, { ...init, signal: combinedSignal });
+      fetchPromise.catch(() => {});
+      return await raceWithAbortSignal(fetchPromise, runtimeSignal);
+    };
+  }
+
   private isHalted(): boolean {
-    return this.stopped || this.wiped || this.abortController.signal.aborted;
+    return this.stopped || this.wiping || this.wiped || this.abortController.signal.aborted;
   }
 
   private recordError(entry: {
@@ -392,6 +482,9 @@ export class ConnectorLifecycleRuntime {
   }
 
   async start(): Promise<void> {
+    if (this.wiping || this.wiped) {
+      throw new Error("Cannot start a wiped installation.");
+    }
     this.stopped = false;
     this.authPaused = false;
     this.abortController = new AbortController();
@@ -505,6 +598,7 @@ export class ConnectorLifecycleRuntime {
     }
 
     const task = (async () => {
+      this.wiping = true;
       this.stop();
 
       let capturedToken: string | null = null;
@@ -521,10 +615,27 @@ export class ConnectorLifecycleRuntime {
         this.options.onError?.(err);
       }
 
+      // Allow all non-self in-flight loops to settle cleanly before closing/wiping SQLite.
+      const settlePromises: Promise<void>[] = [];
+      if (!isInsideLoopScope(this.drainer)) {
+        settlePromises.push(this.drainer.waitForIdle());
+      }
+      if (!isInsideLoopScope(this.heartbeatLoop)) {
+        settlePromises.push(this.heartbeatLoop.waitForIdle());
+      }
+      if (!isInsideLoopScope(this.policySync)) {
+        settlePromises.push(this.policySync.waitForIdle());
+      }
+      if (!isInsideLoopScope(this.commandPoller)) {
+        settlePromises.push(this.commandPoller.waitForIdle());
+      }
+      await Promise.allSettled(settlePromises);
+
       await this.store.wipeLocalState();
       await this.tokenProvider.clearCredentials().catch(() => {});
 
       this.wiped = true;
+      this.wiping = false;
       await this.updateStatusState(
         params.takeover ? "takeover_displaced" : "disconnected",
         params.reason,

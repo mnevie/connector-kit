@@ -8,8 +8,9 @@ import {
   computeS256Challenge,
   normalizeAuthBaseUrl,
   startLoopbackOAuthSignIn,
+  type AuthLifecycleEvent,
 } from "../src/auth/index.js";
-import { createInMemorySecretStore, getPlatformKind } from "../src/platform/index.js";
+import { createInMemorySecretStore, getPlatformKind, type SecretStore } from "../src/platform/index.js";
 
 describe("Better Auth OAuth 2.1 PKCE + Personal Token providers", () => {
   it("normalizes authBaseUrl with or without /api/auth", () => {
@@ -234,5 +235,132 @@ describe("Better Auth OAuth 2.1 PKCE + Personal Token providers", () => {
 
     await provider.clearCredentials();
     expect(await provider.getStatus()).toBe("signed_out");
+  });
+
+  it("prevents concurrent forceRefresh() from resurrecting credentials cleared mid-flight", async () => {
+    const baseStore = createInMemorySecretStore({
+      oauth_credentials_v1: JSON.stringify({
+        accessToken: "expired_1",
+        refreshToken: "rt_1",
+        expiresAtMs: 1_000,
+        scope: "ingest:events offline_access",
+        tokenType: "Bearer",
+        clientId: "mnevie-custom-client",
+        resourceUrl: "https://ingest.mnevie.com/v1",
+        deviceKey: "dev_1",
+      }),
+    });
+
+    // Case 1: clearCredentials() runs while refresh HTTP request is in flight (delayed 200).
+    let fetchStarted!: () => void;
+    const fetchStartedPromise = new Promise<void>((resolve) => {
+      fetchStarted = resolve;
+    });
+    let releaseFetch!: () => void;
+    const fetchGate = new Promise<void>((resolve) => {
+      releaseFetch = resolve;
+    });
+    const events: AuthLifecycleEvent[] = [];
+
+    const provider = new OAuthPkceTokenProvider({
+      clientId: "mnevie-custom-client",
+      clientVersion: "0.1.0",
+      deviceKey: "dev_1",
+      secretStore: baseStore,
+      now: () => 2_000,
+      onAuthEvent: (ev) => {
+        events.push(ev);
+      },
+      // Ignores AbortSignal to test the worst-case race where the HTTP call resolves anyway.
+      fetchImpl: async () => {
+        fetchStarted();
+        await fetchGate;
+        return new Response(
+          JSON.stringify({
+            access_token: "resurrected_tok",
+            refresh_token: "resurrected_rt",
+            expires_in: 3600,
+            token_type: "Bearer",
+            scope: "ingest:events offline_access",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    const refreshPromise = provider.forceRefresh();
+    await fetchStartedPromise;
+    await provider.clearCredentials();
+    expect(await baseStore.hasSecret("oauth_credentials_v1")).toBe(false);
+
+    releaseFetch();
+    await expect(refreshPromise).rejects.toSatisfy(
+      (err: unknown) => err instanceof OAuthAuthError && err.reason === "requires_reconnect",
+    );
+    expect(await baseStore.hasSecret("oauth_credentials_v1")).toBe(false);
+    expect(await provider.getStatus()).toBe("signed_out");
+    expect(events).toEqual([{ type: "signed_out" }]);
+
+    // Case 2: clearCredentials() runs while async secretStore.setSecret() is already awaiting.
+    const backing = createInMemorySecretStore({
+      oauth_credentials_v1: JSON.stringify({
+        accessToken: "expired_2",
+        refreshToken: "rt_2",
+        expiresAtMs: 1_000,
+        scope: "ingest:events offline_access",
+        tokenType: "Bearer",
+        clientId: "mnevie-custom-client",
+        resourceUrl: "https://ingest.mnevie.com/v1",
+        deviceKey: "dev_2",
+      }),
+    });
+    let setStarted!: () => void;
+    const setStartedPromise = new Promise<void>((resolve) => {
+      setStarted = resolve;
+    });
+    let releaseSet!: () => void;
+    const setGate = new Promise<void>((resolve) => {
+      releaseSet = resolve;
+    });
+    const slowSecretStore: SecretStore = {
+      getSecret: (k) => backing.getSecret(k),
+      hasSecret: (k) => backing.hasSecret(k),
+      deleteSecret: (k) => backing.deleteSecret(k),
+      clearAll: () => backing.clearAll(),
+      setSecret: async (k, v) => {
+        setStarted();
+        await setGate;
+        await backing.setSecret(k, v);
+      },
+    };
+
+    const provider2 = new OAuthPkceTokenProvider({
+      clientId: "mnevie-custom-client",
+      clientVersion: "0.1.0",
+      deviceKey: "dev_2",
+      secretStore: slowSecretStore,
+      now: () => 2_000,
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            access_token: "late_write_tok",
+            refresh_token: "late_write_rt",
+            expires_in: 3600,
+            token_type: "Bearer",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    });
+
+    const refresh2 = provider2.forceRefresh();
+    await setStartedPromise;
+    const clear2 = provider2.clearCredentials();
+    releaseSet();
+
+    const [r2, c2] = await Promise.allSettled([refresh2, clear2]);
+    expect(c2.status).toBe("fulfilled");
+    expect(r2.status).toBe("rejected");
+    expect(await backing.hasSecret("oauth_credentials_v1")).toBe(false);
+    expect(await provider2.getStatus()).toBe("signed_out");
   });
 });

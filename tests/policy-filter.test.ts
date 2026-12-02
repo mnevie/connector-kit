@@ -186,6 +186,28 @@ describe("PolicySyncManager (ETag / 304) & local excluded-chat pre-filter (D13 /
       { ...policy, filterMode: "opt_in", excludedConversationIds: [] },
     );
     expect(optInUpsert.action).toBe("allow");
+
+    // conversation.upserted carrying excluded: true MUST still strip members/roster even when
+    // its externalId is not yet listed in policy.excludedConversationIds.
+    const selfExcludedConvUpsert: ConversationUpsertedEvent = {
+      ...excludedConvUpsert,
+      sourceEventId: "evt_conv_self_excl",
+      conversation: { externalId: "chat_local_excluded", type: "group", title: "Local Excluded" },
+      excluded: true,
+    };
+    const selfExclDecision = filterEventForPolicy(selfExcludedConvUpsert, policy);
+    expect(selfExclDecision.action).toBe("allow");
+    if (
+      selfExclDecision.action === "allow" &&
+      selfExclDecision.event.kind === "conversation.upserted"
+    ) {
+      expect(selfExclDecision.event.excluded).toBe(true);
+      expect(selfExclDecision.event.conversation.title).toBe("Local Excluded");
+      expect(selfExclDecision.event.members).toBeUndefined();
+      expect(selfExclDecision.event.membersAdded).toBeUndefined();
+      expect(selfExclDecision.event.membersRemoved).toBeUndefined();
+      expect(selfExclDecision.event.rosterComplete).toBeUndefined();
+    }
   });
 
   it("polls GET /v1/connector/installation with If-None-Match, keeps cached policy on 304, and enforces minClientVersion", async () => {

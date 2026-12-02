@@ -70,11 +70,13 @@ export function filterEventForPolicy(
 
   const conversationExternalId =
     "conversation" in event ? event.conversation.externalId : null;
-  const isExcluded =
+  const isPolicyExcluded =
     conversationExternalId !== null &&
     policy.excludedConversationIds.includes(conversationExternalId);
+  const isEventMarkedExcluded =
+    event.kind === "conversation.upserted" && event.excluded === true;
 
-  if (isExcluded) {
+  if (isPolicyExcluded || isEventMarkedExcluded) {
     if (event.kind === "conversation.upserted") {
       const metadataOnly: ConversationUpsertedEvent = {
         sourceEventId: event.sourceEventId,

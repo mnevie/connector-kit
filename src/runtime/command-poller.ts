@@ -6,6 +6,7 @@ import type {
 } from "@mnevie/ingestion-protocol";
 import { sanitizeErrorCode } from "../diagnostics/sanitizer.js";
 import type { ErrorReactionHandler } from "./error-handler.js";
+import { isAbortError, isDatabaseClosedError, runInLoopScope } from "./loop-scope.js";
 import type { PolicySyncManager } from "./policy-sync.js";
 
 export const DEFAULT_COMMAND_POLL_INTERVAL_MS = 15_000;
@@ -65,6 +66,9 @@ export class CommandInboxPoller {
         return;
       }
       void this.pollOnce().catch((err) => {
+        if (this.options.isStopped?.() || isAbortError(err) || isDatabaseClosedError(err)) {
+          return;
+        }
         this.options.onError?.(err);
       });
     }, this.pollIntervalMs);
@@ -75,6 +79,12 @@ export class CommandInboxPoller {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+  }
+
+  async waitForIdle(): Promise<void> {
+    if (this.inFlightPoll) {
+      await this.inFlightPoll.catch(() => {});
     }
   }
 
@@ -93,12 +103,14 @@ export class CommandInboxPoller {
       return await this.inFlightPoll;
     }
 
-    const task = this.runPollInternal();
+    const task = runInLoopScope(this, () => this.runPollInternal());
     this.inFlightPoll = task;
     try {
       return await task;
     } finally {
-      this.inFlightPoll = null;
+      if (this.inFlightPoll === task) {
+        this.inFlightPoll = null;
+      }
     }
   }
 
@@ -111,21 +123,37 @@ export class CommandInboxPoller {
     let retriedAuth = false;
 
     while (true) {
+      if (this.options.isStopped?.()) {
+        return [];
+      }
       try {
         const res = await this.options.client.leaseCommands({
           maxItems: this.maxItems,
           leaseDurationSec: this.leaseDurationSec,
         });
+        if (this.options.isStopped?.()) {
+          return [];
+        }
         leasedItems = res.items;
         break;
       } catch (err) {
+        if (
+          this.options.isStopped?.() ||
+          isAbortError(err) ||
+          isDatabaseClosedError(err)
+        ) {
+          return [];
+        }
         if (this.options.errorHandler) {
           const reaction = await this.options.errorHandler.handleError(err);
           if (reaction.handled) {
-            if (reaction.action === "retry_once" && !retriedAuth) {
+            if (reaction.action === "retry_once" && !retriedAuth && !this.options.isStopped?.()) {
               retriedAuth = true;
               continue;
             }
+            return [];
+          }
+          if (this.options.isStopped?.()) {
             return [];
           }
         }
@@ -135,6 +163,9 @@ export class CommandInboxPoller {
 
     const results: ExecutedCommandRecord[] = [];
     for (const item of leasedItems) {
+      if (this.options.isStopped?.()) {
+        break;
+      }
       const record = await this.executeCommand(item);
       results.push(record);
       if (
@@ -195,6 +226,9 @@ export class CommandInboxPoller {
   ): Promise<boolean> {
     let retriedAuth = false;
     while (true) {
+      if (this.options.isStopped?.()) {
+        return false;
+      }
       try {
         await this.options.client.completeCommand(item.itemId, {
           leaseToken: item.leaseToken,
@@ -202,17 +236,22 @@ export class CommandInboxPoller {
         });
         return true;
       } catch (err) {
+        if (this.options.isStopped?.() || isAbortError(err) || isDatabaseClosedError(err)) {
+          return false;
+        }
         if (this.options.errorHandler) {
           const reaction = await this.options.errorHandler.handleError(err);
           if (reaction.handled) {
-            if (reaction.action === "retry_once" && !retriedAuth) {
+            if (reaction.action === "retry_once" && !retriedAuth && !this.options.isStopped?.()) {
               retriedAuth = true;
               continue;
             }
             return false;
           }
         }
-        this.options.onError?.(err);
+        if (!this.options.isStopped?.()) {
+          this.options.onError?.(err);
+        }
         return false;
       }
     }

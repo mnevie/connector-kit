@@ -5,11 +5,13 @@ import { describe, expect, it } from "vitest";
 import { IngestionApiClientError } from "@mnevie/ingestion-client";
 import { InMemoryIngestionMockServer } from "@mnevie/ingestion-client/testing";
 import {
+  INGESTION_SCHEMA_VERSION,
   INGESTION_SCOPES,
   type MessageCreatedEvent,
 } from "@mnevie/ingestion-protocol";
 import {
   ConnectorLifecycleRuntime,
+  OAuthAuthError,
   OAuthPkceTokenProvider,
   PersonalTokenProvider,
   createInMemoryLoginItemAdapter,
@@ -420,6 +422,276 @@ describe("ConnectorLifecycleRuntime (heartbeats, command inbox, error reactions 
       expect(completedPayloads[0]?.errorCode).toBe("unexpected_response");
 
       store.close();
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("settles concurrent executeWipe() with in-flight drainNow/sendHeartbeatNow/syncPolicyNow and background interval without database_closed errors", async () => {
+    const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-wipe-race-"));
+    try {
+      for (const responseMode of ["200", "503"] as const) {
+        for (const op of ["drain", "heartbeat", "policySync"] as const) {
+          const dbPath = path.join(tempDir, `race-${op}-${responseMode}.db`);
+          const secretStore = createInMemorySecretStore();
+          const store = await openEncryptedDatabase({ dbPath, secretStore });
+          const onErrors: unknown[] = [];
+
+          let releaseFetch!: () => void;
+          let fetchEnteredResolve!: () => void;
+          const fetchEntered = new Promise<void>((resolve) => {
+            fetchEnteredResolve = resolve;
+          });
+          const fetchGate = new Promise<void>((resolve) => {
+            releaseFetch = resolve;
+          });
+
+          const runtime = new ConnectorLifecycleRuntime({
+            appId: "com.mnevie.race",
+            clientVersion: "0.1.0",
+            baseUrl: "https://ingest.mnevie.test/v1",
+            store,
+            tokenProvider: new PersonalTokenProvider({
+              token: "tok_race",
+              secretStore,
+              requireMneviePrefix: false,
+            }),
+            updater: createNoopUpdaterAdapter(),
+            onError: (err) => {
+              onErrors.push(err);
+            },
+            // Intentionally ignores init.signal to prove abort-ignoring fetchImpls also settle cleanly.
+            fetchImpl: async () => {
+              fetchEnteredResolve();
+              await fetchGate;
+              if (responseMode === "503") {
+                return new Response(
+                  JSON.stringify({ error: { code: "internal_error", message: "down" } }),
+                  { status: 503, headers: { "Content-Type": "application/json" } },
+                );
+              }
+              if (op === "drain") {
+                return new Response(
+                  JSON.stringify({
+                    schemaVersion: INGESTION_SCHEMA_VERSION,
+                    receipts: [
+                      {
+                        sourceEventId: "evt_race_1",
+                        receiptId: "rcpt_race_1",
+                        status: "accepted",
+                      },
+                    ],
+                  }),
+                  { status: 200, headers: { "Content-Type": "application/json" } },
+                );
+              }
+              if (op === "heartbeat") {
+                return new Response(
+                  JSON.stringify({
+                    installationId: "inst_race",
+                    status: "connected",
+                    serverTime: new Date().toISOString(),
+                  }),
+                  { status: 200, headers: { "Content-Type": "application/json" } },
+                );
+              }
+              return new Response(
+                JSON.stringify({
+                  installationId: "inst_race",
+                  provider: "imessage",
+                  captureEnabled: true,
+                  generation: 1,
+                  minClientVersion: "0.1.0",
+                  syncFrom: null,
+                  lateArrivalThresholdSec: 21600,
+                  filterMode: "opt_out",
+                  excludedConversationIds: [],
+                  attachmentsEnabledConversationIds: [],
+                  limits: {
+                    maxEventsPerBatch: 100,
+                    maxBatchBytes: 1_048_576,
+                    maxRequestsPerMinute: 60,
+                    maxAttachmentBytes: 26_214_400,
+                  },
+                }),
+                { status: 200, headers: { "Content-Type": "application/json" } },
+              );
+            },
+          });
+
+          if (op === "drain") {
+            runtime.enqueueEvent(makeMessage("evt_race_1", "in flight"));
+          }
+
+          const opPromise =
+            op === "drain"
+              ? runtime.drainNow()
+              : op === "heartbeat"
+                ? runtime.sendHeartbeatNow()
+                : runtime.syncPolicyNow();
+
+          await fetchEntered;
+          const wipePromise = runtime.executeWipe({ reason: "purge", takeover: false });
+          releaseFetch();
+
+          const [opResult, wipeResult] = await Promise.allSettled([opPromise, wipePromise]);
+          expect(opResult.status).toBe("fulfilled");
+          expect(wipeResult.status).toBe("fulfilled");
+          if (op === "drain" && opResult.status === "fulfilled") {
+            expect((opResult.value as { blockedBy: string }).blockedBy).toBe("paused");
+          }
+          if (op === "heartbeat" && opResult.status === "fulfilled") {
+            expect(opResult.value).toBeNull();
+          }
+          if (op === "policySync" && opResult.status === "fulfilled") {
+            expect((opResult.value as { halted: boolean }).halted).toBe(true);
+          }
+          expect(runtime.isWiped()).toBe(true);
+          expect(fs.existsSync(dbPath)).toBe(false);
+          expect(onErrors).toEqual([]);
+          expect(runtime.getDiagnosticsSnapshot().recentErrors).toEqual([]);
+        }
+      }
+
+      // Background interval drain (drainer.start()) + executeWipe mid-flight.
+      const intervalDbPath = path.join(tempDir, "interval-race.db");
+      const intervalSec = createInMemorySecretStore();
+      const intervalStore = await openEncryptedDatabase({
+        dbPath: intervalDbPath,
+        secretStore: intervalSec,
+      });
+      const intervalErrors: unknown[] = [];
+      let intervalFetchStarted!: () => void;
+      const intervalFetchStartedPromise = new Promise<void>((resolve) => {
+        intervalFetchStarted = resolve;
+      });
+      let releaseIntervalFetch!: () => void;
+      const intervalFetchGate = new Promise<void>((resolve) => {
+        releaseIntervalFetch = resolve;
+      });
+
+      const intervalRuntime = new ConnectorLifecycleRuntime({
+        appId: "com.mnevie.interval-race",
+        clientVersion: "0.1.0",
+        baseUrl: "https://ingest.mnevie.test/v1",
+        store: intervalStore,
+        tokenProvider: new PersonalTokenProvider({
+          token: "tok_interval",
+          secretStore: intervalSec,
+          requireMneviePrefix: false,
+        }),
+        updater: createNoopUpdaterAdapter(),
+        drainIntervalMs: 10,
+        onError: (err) => {
+          intervalErrors.push(err);
+        },
+        fetchImpl: async () => {
+          intervalFetchStarted();
+          await intervalFetchGate;
+          return new Response(
+            JSON.stringify({
+              schemaVersion: INGESTION_SCHEMA_VERSION,
+              receipts: [
+                { sourceEventId: "evt_int_1", receiptId: "rcpt_int_1", status: "accepted" },
+              ],
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      });
+
+      intervalRuntime.enqueueEvent(makeMessage("evt_int_1", "interval"));
+      intervalRuntime.drainer.start();
+      await intervalFetchStartedPromise;
+      const wipeRes = await intervalRuntime.executeWipe({ reason: "purge", takeover: false });
+      releaseIntervalFetch();
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(wipeRes.wiped).toBe(true);
+      expect(intervalRuntime.isWiped()).toBe(true);
+      expect(fs.existsSync(intervalDbPath)).toBe(false);
+      expect(intervalErrors).toEqual([]);
+      expect(intervalRuntime.getDiagnosticsSnapshot().recentErrors).toEqual([]);
+    } finally {
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("prevents concurrent OAuth forceRefresh() from resurrecting wiped secrets during executeWipe()", async () => {
+    const tempDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-oauth-wipe-race-"));
+    try {
+      const nowMs = 1_700_000_000_000;
+      const dbPath = path.join(tempDir, "oauth-race.db");
+      const secretStore = createInMemorySecretStore({
+        oauth_credentials_v1: JSON.stringify({
+          accessToken: "expired_access",
+          refreshToken: "rt_before_wipe",
+          expiresAtMs: nowMs + 600_000,
+          scope: [...INGESTION_SCOPES, "offline_access"].join(" "),
+          tokenType: "Bearer",
+          clientId: "mnevie-whatsapp-connector",
+          resourceUrl: "https://ingest.mnevie.test/v1",
+          deviceKey: "dev_oauth_race",
+        }),
+      });
+      const store = await openEncryptedDatabase({ dbPath, secretStore, now: () => nowMs });
+
+      let refreshFetchStarted!: () => void;
+      const refreshStarted = new Promise<void>((resolve) => {
+        refreshFetchStarted = resolve;
+      });
+      let releaseRefreshFetch!: () => void;
+      const refreshGate = new Promise<void>((resolve) => {
+        releaseRefreshFetch = resolve;
+      });
+
+      const oauthProvider = new OAuthPkceTokenProvider({
+        clientId: "mnevie-whatsapp-connector",
+        clientVersion: "0.1.0",
+        deviceKey: "dev_oauth_race",
+        secretStore,
+        now: () => nowMs,
+        fetchImpl: async () => {
+          refreshFetchStarted();
+          await refreshGate;
+          return new Response(
+            JSON.stringify({
+              access_token: "resurrected_access_tok",
+              refresh_token: "resurrected_rt",
+              expires_in: 3600,
+              token_type: "Bearer",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      });
+
+      const runtime = new ConnectorLifecycleRuntime({
+        appId: "com.mnevie.oauth-race",
+        clientVersion: "0.1.0",
+        baseUrl: "https://ingest.mnevie.test/v1",
+        store,
+        tokenProvider: oauthProvider,
+        updater: createNoopUpdaterAdapter(),
+        now: () => nowMs,
+      });
+
+      const refreshPromise = oauthProvider.forceRefresh();
+      await refreshStarted;
+
+      const wipeResult = await runtime.executeWipe({ reason: "purge", takeover: false });
+      expect(wipeResult.wiped).toBe(true);
+      expect(await secretStore.hasSecret("oauth_credentials_v1")).toBe(false);
+
+      releaseRefreshFetch();
+      const [refreshSettled] = await Promise.allSettled([refreshPromise]);
+      expect(refreshSettled.status).toBe("rejected");
+      if (refreshSettled.status === "rejected") {
+        expect(refreshSettled.reason).toBeInstanceOf(OAuthAuthError);
+      }
+      expect(await secretStore.hasSecret("oauth_credentials_v1")).toBe(false);
+      expect(await oauthProvider.getStatus()).toBe("signed_out");
+      expect(fs.existsSync(dbPath)).toBe(false);
     } finally {
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
