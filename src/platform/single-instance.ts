@@ -1,15 +1,26 @@
 import { requireElectronModule } from "./electron-runtime.js";
 import type { SingleInstanceLockHandle } from "./types.js";
 
+export interface SecondInstanceDetails {
+  argv: string[];
+  workingDirectory: string;
+}
+
 export interface ElectronSingleInstanceAppLike {
   requestSingleInstanceLock(): boolean;
   releaseSingleInstanceLock(): void;
-  on(event: "second-instance", listener: () => void): unknown;
-  removeListener?(event: "second-instance", listener: () => void): unknown;
+  on(
+    event: "second-instance",
+    listener: (_event?: unknown, argv?: string[], workingDirectory?: string) => void,
+  ): unknown;
+  removeListener?(
+    event: "second-instance",
+    listener: (_event?: unknown, argv?: string[], workingDirectory?: string) => void,
+  ): unknown;
 }
 
 export function acquireSingleInstanceLock(
-  onSecondInstance: () => void,
+  onSecondInstance: (details?: SecondInstanceDetails) => void,
   appLike?: ElectronSingleInstanceAppLike,
 ): SingleInstanceLockHandle {
   const app = appLike ?? requireElectronModule().app;
@@ -21,8 +32,15 @@ export function acquireSingleInstanceLock(
     };
   }
 
-  const handler = () => {
-    onSecondInstance();
+  const handler = (_event?: unknown, argv?: string[], workingDirectory?: string) => {
+    if (Array.isArray(argv) || typeof workingDirectory === "string") {
+      onSecondInstance({
+        argv: Array.isArray(argv) ? [...argv] : [],
+        workingDirectory: typeof workingDirectory === "string" ? workingDirectory : "",
+      });
+    } else {
+      onSecondInstance();
+    }
   };
   app.on("second-instance", handler);
 

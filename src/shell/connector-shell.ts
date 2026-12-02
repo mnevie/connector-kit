@@ -52,6 +52,7 @@ export interface ConnectorShellOptions {
   windowFactory?: StatusPopoverWindowFactory;
   hooks?: ConnectorShellHooks;
   initialState?: Partial<ConnectorShellState>;
+  quitOnDuplicateInstance?: boolean;
 }
 
 const STATUS_LABELS: Record<ConnectorShellStatus, string> = {
@@ -275,6 +276,9 @@ export function createConnectorShell(options: ConnectorShellOptions): ConnectorS
         void showStatusPopover();
       });
       if (!singleInstanceHandle.acquired) {
+        if (options.quitOnDuplicateInstance) {
+          windowFactory.quitApp();
+        }
         return { singleInstanceAcquired: false };
       }
       options.tray.onActivate(() => {

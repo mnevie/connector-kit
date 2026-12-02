@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -44,6 +45,122 @@ function assertSmokePayload(line, context) {
   return json;
 }
 
+function parseJsonLines(stdout) {
+  return stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("{"))
+    .map((line) => JSON.parse(line));
+}
+
+async function runMultiInstanceElectronSmoke() {
+  const userDataDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-electron-multi-"));
+  const sharedEnv = {
+    ...process.env,
+    MNEVIE_ELECTRON_MULTI_INSTANCE: "1",
+    MNEVIE_SMOKE_USER_DATA_DIR: userDataDir,
+  };
+  delete sharedEnv.MNEVIE_ELECTRON_SMOKE;
+
+  let primaryChild = null;
+  try {
+    let primaryStdout = "";
+    let primaryStderr = "";
+
+    primaryChild = spawn(electronPath, [entryPath, "--disable-gpu"], {
+      cwd: root,
+      shell: false,
+      env: sharedEnv,
+    });
+
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(
+          new Error(
+            `Timed out waiting for primary Electron instance ready.\nstdout:\n${primaryStdout}\nstderr:\n${primaryStderr}`,
+          ),
+        );
+      }, 20_000);
+
+      primaryChild.stdout.on("data", (chunk) => {
+        primaryStdout += chunk.toString("utf8");
+        const events = parseJsonLines(primaryStdout);
+        if (events.some((evt) => evt.event === "primary_ready")) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      primaryChild.stderr.on("data", (chunk) => {
+        primaryStderr += chunk.toString("utf8");
+      });
+      primaryChild.once("exit", (code) => {
+        clearTimeout(timer);
+        reject(
+          new Error(
+            `Primary Electron instance exited early with code ${code}.\nstdout:\n${primaryStdout}\nstderr:\n${primaryStderr}`,
+          ),
+        );
+      });
+    });
+
+    const secondaryRes = spawnSync(electronPath, [entryPath, "--disable-gpu"], {
+      cwd: root,
+      encoding: "utf8",
+      shell: false,
+      timeout: 20_000,
+      env: sharedEnv,
+    });
+    if (secondaryRes.error) {
+      throw secondaryRes.error;
+    }
+    assert.equal(
+      secondaryRes.status,
+      0,
+      `Expected secondary instance to exit 0, got ${secondaryRes.status}\nstdout:\n${secondaryRes.stdout}\nstderr:\n${secondaryRes.stderr}`,
+    );
+    const secondaryEvents = parseJsonLines(secondaryRes.stdout);
+    assert.ok(
+      secondaryEvents.some((evt) => evt.event === "secondary_rejected" && evt.acquired === false),
+      `Expected secondary_rejected event, got: ${secondaryRes.stdout}`,
+    );
+
+    const primaryExitCode = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        reject(
+          new Error(
+            `Timed out waiting for primary Electron instance exit.\nstdout:\n${primaryStdout}\nstderr:\n${primaryStderr}`,
+          ),
+        );
+      }, 20_000);
+      primaryChild.once("exit", (code) => {
+        clearTimeout(timer);
+        resolve(code);
+      });
+    });
+
+    assert.equal(
+      primaryExitCode,
+      0,
+      `Expected primary instance exit 0, got ${primaryExitCode}\nstdout:\n${primaryStdout}\nstderr:\n${primaryStderr}`,
+    );
+    const primaryEvents = parseJsonLines(primaryStdout);
+    assert.ok(
+      primaryEvents.some((evt) => evt.event === "second_instance_received"),
+      `Expected second_instance_received event, got: ${primaryStdout}`,
+    );
+    const wipedEvt = primaryEvents.find((evt) => evt.event === "primary_wiped_and_exiting");
+    assert.ok(wipedEvt, `Expected primary_wiped_and_exiting event, got: ${primaryStdout}`);
+    assert.equal(wipedEvt.wipedOk, true);
+    assert.equal(wipedEvt.sqliteWrongKeyRejected, true);
+    console.log(`Electron multi-instance lock + safeStorage + wipe smoke passed: ${JSON.stringify(wipedEvt)}`);
+  } finally {
+    if (primaryChild && primaryChild.exitCode === null) {
+      primaryChild.kill("SIGTERM");
+    }
+    fs.rmSync(userDataDir, { recursive: true, force: true });
+  }
+}
+
 // 1. Verify Electron binary version
 const versionRes = spawnSync(electronPath, ["--version"], {
   cwd: root,
@@ -65,7 +182,10 @@ const devLine = devStdout
 assertSmokePayload(devLine, entryPath);
 console.log(`Electron dist smoke passed: ${devLine}`);
 
-// 3. Verify unpacked electron-builder binary in release-smoke/
+// 3. Verify real two-process Electron single-instance lock + safeStorage + SQLite wipe
+await runMultiInstanceElectronSmoke();
+
+// 4. Verify unpacked electron-builder binary in release-smoke/
 const releaseSmokeDir = path.join(root, "release-smoke");
 if (fs.existsSync(releaseSmokeDir)) {
   const candidates = [

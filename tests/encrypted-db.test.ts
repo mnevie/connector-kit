@@ -26,11 +26,12 @@ describe("EncryptedConnectorStore (better-sqlite3-multiple-ciphers)", () => {
       });
 
       expect(await secretStore.getSecret(SQLITE_DEK_SECRET_KEY)).toMatch(/^[0-9a-f]{64}$/);
-      expect(store.listSchemaMigrations()).toHaveLength(1);
+      expect(store.listSchemaMigrations()).toHaveLength(2);
       expect(store.listTables()).toEqual(
         expect.arrayContaining([
           "schema_migrations",
           "outbound_spool",
+          "spool_telemetry",
           "sync_cursors",
           "policy_cache",
           "installation_metadata",

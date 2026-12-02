@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import Database from "better-sqlite3-multiple-ciphers";
 import {
+  DESKTOP_OFFLINE_SPOOL_MAX_DAYS,
   InstallationPolicyResponseSchema,
   type InstallationPolicyResponse,
 } from "@mnevie/ingestion-protocol";
@@ -10,6 +11,8 @@ import type { SecretStore } from "../platform/types.js";
 import { EncryptedDatabaseError } from "./errors.js";
 
 export const SQLITE_DEK_SECRET_KEY = "sqlite_dek_v1";
+export const DEFAULT_MAX_SPOOL_AGE_MS = DESKTOP_OFFLINE_SPOOL_MAX_DAYS * 86_400 * 1000;
+export const DEFAULT_MAX_SPOOL_BYTES = 100 * 1024 * 1024;
 const HEX_256_REGEX = /^[0-9a-f]{64}$/i;
 
 export type AuthState =
@@ -44,6 +47,51 @@ export interface SpoolStats {
   count: number;
   totalBytes: number;
   oldestEnqueuedAtMs: number | null;
+}
+
+export interface SpoolBoundsOptions {
+  maxAgeMs?: number;
+  maxBytes?: number;
+  nowMs?: number;
+}
+
+export interface SpoolEvictionResult {
+  expiredEvicted: number;
+  overflowEvicted: number;
+  evictedBytes: number;
+}
+
+export interface BoundedEnqueueResult {
+  seq: number | null;
+  deduplicated: boolean;
+  quarantinedOversized: boolean;
+  evicted: SpoolEvictionResult;
+}
+
+export interface QuarantineMoveItem {
+  seq: number;
+  sourceEventId: string;
+  reasonCode: string;
+  payloadJson: string;
+}
+
+export interface MoveToQuarantineOptions {
+  nowMs?: number;
+  markUnrecoverableGap?: boolean;
+}
+
+export interface SpoolMetrics {
+  count: number;
+  totalBytes: number;
+  oldestEnqueuedAtMs: number | null;
+  queueAgeSec: number;
+  queueOverflow: boolean;
+  unrecoverableGap: boolean;
+  quarantinedCount: number;
+  evictedExpiredCount: number;
+  evictedOverflowCount: number;
+  uploadedEventsCount: number;
+  failedBatchesCount: number;
 }
 
 export interface SyncCursorRecord {
@@ -156,6 +204,36 @@ const MIGRATIONS: readonly MigrationDefinition[] = [
         updated_at_ms INTEGER NOT NULL,
         PRIMARY KEY (namespace, key)
       );
+    `,
+  },
+  {
+    version: 2,
+    name: "002_spool_telemetry",
+    sql: `
+      CREATE TABLE IF NOT EXISTS spool_telemetry (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        queue_overflow INTEGER NOT NULL DEFAULT 0,
+        unrecoverable_gap INTEGER NOT NULL DEFAULT 0,
+        evicted_expired_count INTEGER NOT NULL DEFAULT 0,
+        evicted_overflow_count INTEGER NOT NULL DEFAULT 0,
+        uploaded_events_count INTEGER NOT NULL DEFAULT 0,
+        failed_batches_count INTEGER NOT NULL DEFAULT 0,
+        last_eviction_at_ms INTEGER,
+        reported_eviction_at_ms INTEGER,
+        updated_at_ms INTEGER NOT NULL
+      );
+      INSERT OR IGNORE INTO spool_telemetry (
+        id,
+        queue_overflow,
+        unrecoverable_gap,
+        evicted_expired_count,
+        evicted_overflow_count,
+        uploaded_events_count,
+        failed_batches_count,
+        last_eviction_at_ms,
+        reported_eviction_at_ms,
+        updated_at_ms
+      ) VALUES (1, 0, 0, 0, 0, 0, 0, NULL, NULL, 0);
     `,
   },
 ];
@@ -477,6 +555,428 @@ export class EncryptedConnectorStore {
       totalBytes: row?.total_bytes ?? 0,
       oldestEnqueuedAtMs: row?.oldest_enqueued ?? null,
     };
+  }
+
+  private ensureSpoolTelemetryRow(db: Database.Database, nowMs: number): void {
+    db.prepare<[number]>(
+      `INSERT OR IGNORE INTO spool_telemetry (
+        id,
+        queue_overflow,
+        unrecoverable_gap,
+        evicted_expired_count,
+        evicted_overflow_count,
+        uploaded_events_count,
+        failed_batches_count,
+        last_eviction_at_ms,
+        reported_eviction_at_ms,
+        updated_at_ms
+      ) VALUES (1, 0, 0, 0, 0, 0, 0, NULL, NULL, ?)`,
+    ).run(nowMs);
+  }
+
+  private evictOverflowInTx(
+    db: Database.Database,
+    maxBytes: number,
+    nowMs: number,
+  ): { overflowEvicted: number; evictedBytes: number } {
+    const totalRow = db
+      .prepare<[], { total_bytes: number }>(
+        "SELECT coalesce(sum(byte_size), 0) AS total_bytes FROM outbound_spool",
+      )
+      .get();
+    let totalBytes = totalRow?.total_bytes ?? 0;
+    if (totalBytes <= maxBytes) {
+      return { overflowEvicted: 0, evictedBytes: 0 };
+    }
+
+    const selectOldest = db.prepare<[], { seq: number; byte_size: number }>(
+      "SELECT seq, byte_size FROM outbound_spool ORDER BY seq ASC LIMIT 1",
+    );
+    const deleteBySeq = db.prepare<[number]>("DELETE FROM outbound_spool WHERE seq = ?");
+
+    let overflowEvicted = 0;
+    let evictedBytes = 0;
+    while (totalBytes > maxBytes) {
+      const oldest = selectOldest.get();
+      if (!oldest) {
+        break;
+      }
+      deleteBySeq.run(oldest.seq);
+      totalBytes -= oldest.byte_size;
+      overflowEvicted += 1;
+      evictedBytes += oldest.byte_size;
+    }
+
+    if (overflowEvicted > 0) {
+      this.ensureSpoolTelemetryRow(db, nowMs);
+      db.prepare<[number, number, number]>(
+        `UPDATE spool_telemetry
+         SET queue_overflow = 1,
+             unrecoverable_gap = 1,
+             evicted_overflow_count = evicted_overflow_count + ?,
+             last_eviction_at_ms = ?,
+             updated_at_ms = ?
+         WHERE id = 1`,
+      ).run(overflowEvicted, nowMs, nowMs);
+    }
+
+    return { overflowEvicted, evictedBytes };
+  }
+
+  private evictSpoolInTx(
+    db: Database.Database,
+    options?: SpoolBoundsOptions,
+  ): SpoolEvictionResult {
+    const nowMs = options?.nowMs ?? this.now();
+    const maxAgeMs = Math.max(1, options?.maxAgeMs ?? DEFAULT_MAX_SPOOL_AGE_MS);
+    const maxBytes = Math.max(1, options?.maxBytes ?? DEFAULT_MAX_SPOOL_BYTES);
+    this.ensureSpoolTelemetryRow(db, nowMs);
+
+    const cutoffMs = nowMs - maxAgeMs;
+    const expiredStats = db
+      .prepare<[number], { cnt: number; total_bytes: number }>(
+        "SELECT count(*) AS cnt, coalesce(sum(byte_size), 0) AS total_bytes FROM outbound_spool WHERE enqueued_at_ms < ?",
+      )
+      .get(cutoffMs);
+    const expiredEvicted = expiredStats?.cnt ?? 0;
+    let evictedBytes = expiredStats?.total_bytes ?? 0;
+
+    if (expiredEvicted > 0) {
+      db.prepare<[number]>("DELETE FROM outbound_spool WHERE enqueued_at_ms < ?").run(cutoffMs);
+      db.prepare<[number, number, number]>(
+        `UPDATE spool_telemetry
+         SET unrecoverable_gap = 1,
+             evicted_expired_count = evicted_expired_count + ?,
+             last_eviction_at_ms = ?,
+             updated_at_ms = ?
+         WHERE id = 1`,
+      ).run(expiredEvicted, nowMs, nowMs);
+    }
+
+    const overflow = this.evictOverflowInTx(db, maxBytes, nowMs);
+    evictedBytes += overflow.evictedBytes;
+    return {
+      expiredEvicted,
+      overflowEvicted: overflow.overflowEvicted,
+      evictedBytes,
+    };
+  }
+
+  evictSpool(options?: SpoolBoundsOptions): SpoolEvictionResult {
+    const db = this.requireDb();
+    return db.transaction(() => this.evictSpoolInTx(db, options))();
+  }
+
+  enqueueSpoolEventBounded(
+    input: EnqueueSpoolEventInput,
+    options?: SpoolBoundsOptions,
+  ): BoundedEnqueueResult {
+    const db = this.requireDb();
+    const evictNowMs = options?.nowMs ?? this.now();
+    const maxAgeMs = Math.max(1, options?.maxAgeMs ?? DEFAULT_MAX_SPOOL_AGE_MS);
+    const maxBytes = Math.max(1, options?.maxBytes ?? DEFAULT_MAX_SPOOL_BYTES);
+    const enqueuedAtMs = input.enqueuedAtMs ?? evictNowMs;
+    const byteSize = input.byteSize ?? Buffer.byteLength(input.payloadJson, "utf8");
+    const nextAttemptAtMs = input.nextAttemptAtMs ?? 0;
+
+    return db.transaction(() => {
+      const evicted = this.evictSpoolInTx(db, {
+        maxAgeMs,
+        maxBytes,
+        nowMs: evictNowMs,
+      });
+
+      const existing = db
+        .prepare<[string], { seq: number }>(
+          "SELECT seq FROM outbound_spool WHERE source_event_id = ?",
+        )
+        .get(input.sourceEventId);
+      if (existing) {
+        return {
+          seq: existing.seq,
+          deduplicated: true,
+          quarantinedOversized: false,
+          evicted,
+        };
+      }
+
+      if (byteSize > maxBytes) {
+        const alreadyQuarantined = db
+          .prepare<[string], { id: number }>(
+            "SELECT id FROM quarantined_events WHERE source_event_id = ? LIMIT 1",
+          )
+          .get(input.sourceEventId);
+        if (!alreadyQuarantined) {
+          db.prepare<[string, string, string, number]>(
+            `INSERT INTO quarantined_events (source_event_id, reason_code, payload_json, quarantined_at_ms)
+             VALUES (?, ?, ?, ?)`,
+          ).run(input.sourceEventId, "payload_too_large", input.payloadJson, evictNowMs);
+        }
+        this.ensureSpoolTelemetryRow(db, evictNowMs);
+        db.prepare<[number, number]>(
+          `UPDATE spool_telemetry
+           SET queue_overflow = 1,
+               unrecoverable_gap = 1,
+               last_eviction_at_ms = ?,
+               updated_at_ms = ?
+           WHERE id = 1`,
+        ).run(evictNowMs, evictNowMs);
+        return {
+          seq: null,
+          deduplicated: false,
+          quarantinedOversized: true,
+          evicted,
+        };
+      }
+
+      const res = db
+        .prepare<[string, string, string, number, number, number]>(
+          `INSERT INTO outbound_spool (
+            source_event_id, kind, payload_json, byte_size, enqueued_at_ms, attempts, next_attempt_at_ms
+          ) VALUES (?, ?, ?, ?, ?, 0, ?)`,
+        )
+        .run(
+          input.sourceEventId,
+          input.kind,
+          input.payloadJson,
+          byteSize,
+          enqueuedAtMs,
+          nextAttemptAtMs,
+        );
+      const seq = Number(res.lastInsertRowid);
+      const postOverflow = this.evictOverflowInTx(db, maxBytes, evictNowMs);
+      return {
+        seq,
+        deduplicated: false,
+        quarantinedOversized: false,
+        evicted: {
+          expiredEvicted: evicted.expiredEvicted,
+          overflowEvicted: evicted.overflowEvicted + postOverflow.overflowEvicted,
+          evictedBytes: evicted.evictedBytes + postOverflow.evictedBytes,
+        },
+      };
+    })();
+  }
+
+  peekHeadSpoolEvents(limit = 100): SpoolEventRow[] {
+    const db = this.requireDb();
+    return db
+      .prepare<
+        [number],
+        {
+          seq: number;
+          source_event_id: string;
+          kind: string;
+          payload_json: string;
+          byte_size: number;
+          enqueued_at_ms: number;
+          attempts: number;
+          next_attempt_at_ms: number;
+          last_error_code: string | null;
+        }
+      >(
+        `SELECT seq, source_event_id, kind, payload_json, byte_size, enqueued_at_ms, attempts, next_attempt_at_ms, last_error_code
+         FROM outbound_spool
+         ORDER BY seq ASC
+         LIMIT ?`,
+      )
+      .all(limit)
+      .map((r) => ({
+        seq: r.seq,
+        sourceEventId: r.source_event_id,
+        kind: r.kind,
+        payloadJson: r.payload_json,
+        byteSize: r.byte_size,
+        enqueuedAtMs: r.enqueued_at_ms,
+        attempts: r.attempts,
+        nextAttemptAtMs: r.next_attempt_at_ms,
+        lastErrorCode: r.last_error_code,
+      }));
+  }
+
+  markSpoolBatchFailed(
+    seqs: readonly number[],
+    nextAttemptAtMs: number,
+    errorCode: string | null,
+  ): void {
+    const db = this.requireDb();
+    if (seqs.length === 0) {
+      return;
+    }
+    const nowMs = this.now();
+    const placeholders = seqs.map(() => "?").join(", ");
+    db.transaction(() => {
+      db.prepare(
+        `UPDATE outbound_spool
+         SET attempts = attempts + 1, next_attempt_at_ms = ?, last_error_code = ?
+         WHERE seq IN (${placeholders})`,
+      ).run(nextAttemptAtMs, errorCode, ...seqs);
+      this.ensureSpoolTelemetryRow(db, nowMs);
+      db.prepare<[number]>(
+        `UPDATE spool_telemetry
+         SET failed_batches_count = failed_batches_count + 1,
+             updated_at_ms = ?
+         WHERE id = 1`,
+      ).run(nowMs);
+    })();
+  }
+
+  markSpoolBatchDelivered(seqs: readonly number[]): number {
+    const db = this.requireDb();
+    if (seqs.length === 0) {
+      return 0;
+    }
+    const nowMs = this.now();
+    const placeholders = seqs.map(() => "?").join(", ");
+    return db.transaction(() => {
+      const res = db
+        .prepare(`DELETE FROM outbound_spool WHERE seq IN (${placeholders})`)
+        .run(...seqs);
+      if (res.changes > 0) {
+        this.ensureSpoolTelemetryRow(db, nowMs);
+        db.prepare<[number, number]>(
+          `UPDATE spool_telemetry
+           SET uploaded_events_count = uploaded_events_count + ?,
+               updated_at_ms = ?
+           WHERE id = 1`,
+        ).run(res.changes, nowMs);
+      }
+      return res.changes;
+    })();
+  }
+
+  moveSpoolEventsToQuarantine(
+    items: readonly QuarantineMoveItem[],
+    optionsOrNowMs?: number | MoveToQuarantineOptions,
+  ): number {
+    const db = this.requireDb();
+    if (items.length === 0) {
+      return 0;
+    }
+    const nowMs =
+      typeof optionsOrNowMs === "number"
+        ? optionsOrNowMs
+        : (optionsOrNowMs?.nowMs ?? this.now());
+    const markUnrecoverableGap =
+      typeof optionsOrNowMs === "object" && optionsOrNowMs !== null
+        ? (optionsOrNowMs.markUnrecoverableGap ?? false)
+        : false;
+
+    return db.transaction(() => {
+      const checkExisting = db.prepare<[string], { id: number }>(
+        "SELECT id FROM quarantined_events WHERE source_event_id = ? LIMIT 1",
+      );
+      const insertQuarantine = db.prepare<[string, string, string, number]>(
+        `INSERT INTO quarantined_events (source_event_id, reason_code, payload_json, quarantined_at_ms)
+         VALUES (?, ?, ?, ?)`,
+      );
+      let inserted = 0;
+      for (const item of items) {
+        const existing = checkExisting.get(item.sourceEventId);
+        if (!existing) {
+          insertQuarantine.run(item.sourceEventId, item.reasonCode, item.payloadJson, nowMs);
+          inserted += 1;
+        }
+      }
+
+      const seqs = items.map((item) => item.seq);
+      const placeholders = seqs.map(() => "?").join(", ");
+      db.prepare(`DELETE FROM outbound_spool WHERE seq IN (${placeholders})`).run(...seqs);
+
+      if (markUnrecoverableGap) {
+        this.ensureSpoolTelemetryRow(db, nowMs);
+        db.prepare<[number, number]>(
+          `UPDATE spool_telemetry
+           SET unrecoverable_gap = 1,
+               last_eviction_at_ms = ?,
+               updated_at_ms = ?
+           WHERE id = 1`,
+        ).run(nowMs, nowMs);
+      }
+
+      return inserted;
+    })();
+  }
+
+  getSpoolMetrics(nowMs = this.now()): SpoolMetrics {
+    const db = this.requireDb();
+    const stats = this.getSpoolStats();
+    const quarantinedRow = db
+      .prepare<[], { cnt: number }>("SELECT count(*) AS cnt FROM quarantined_events")
+      .get();
+    const telemetryRow = db
+      .prepare<
+        [],
+        {
+          queue_overflow: number;
+          unrecoverable_gap: number;
+          evicted_expired_count: number;
+          evicted_overflow_count: number;
+          uploaded_events_count: number;
+          failed_batches_count: number;
+        }
+      >(
+        `SELECT queue_overflow, unrecoverable_gap, evicted_expired_count, evicted_overflow_count,
+                uploaded_events_count, failed_batches_count
+         FROM spool_telemetry WHERE id = 1`,
+      )
+      .get();
+
+    const queueAgeSec =
+      stats.count === 0 || stats.oldestEnqueuedAtMs === null
+        ? 0
+        : Math.max(0, Math.floor((nowMs - stats.oldestEnqueuedAtMs) / 1000));
+
+    return {
+      count: stats.count,
+      totalBytes: stats.totalBytes,
+      oldestEnqueuedAtMs: stats.oldestEnqueuedAtMs,
+      queueAgeSec,
+      queueOverflow: Boolean(telemetryRow?.queue_overflow ?? 0),
+      unrecoverableGap: Boolean(telemetryRow?.unrecoverable_gap ?? 0),
+      quarantinedCount: quarantinedRow?.cnt ?? 0,
+      evictedExpiredCount: telemetryRow?.evicted_expired_count ?? 0,
+      evictedOverflowCount: telemetryRow?.evicted_overflow_count ?? 0,
+      uploadedEventsCount: telemetryRow?.uploaded_events_count ?? 0,
+      failedBatchesCount: telemetryRow?.failed_batches_count ?? 0,
+    };
+  }
+
+  markSpoolTelemetryReported(reportedAtMs = this.now()): void {
+    const db = this.requireDb();
+    db.transaction(() => {
+      this.ensureSpoolTelemetryRow(db, reportedAtMs);
+      const telemetryRow = db
+        .prepare<[], { last_eviction_at_ms: number | null }>(
+          "SELECT last_eviction_at_ms FROM spool_telemetry WHERE id = 1",
+        )
+        .get();
+      const lastEvictionAtMs = telemetryRow?.last_eviction_at_ms ?? null;
+      const spoolRow = db
+        .prepare<[], { cnt: number }>("SELECT count(*) AS cnt FROM outbound_spool")
+        .get();
+      const spoolEmpty = (spoolRow?.cnt ?? 0) === 0;
+
+      if (lastEvictionAtMs !== null && lastEvictionAtMs <= reportedAtMs) {
+        if (spoolEmpty) {
+          db.prepare<[number, number]>(
+            `UPDATE spool_telemetry
+             SET reported_eviction_at_ms = ?,
+                 queue_overflow = 0,
+                 unrecoverable_gap = 0,
+                 updated_at_ms = ?
+             WHERE id = 1`,
+          ).run(lastEvictionAtMs, reportedAtMs);
+        } else {
+          db.prepare<[number, number]>(
+            `UPDATE spool_telemetry
+             SET reported_eviction_at_ms = ?,
+                 updated_at_ms = ?
+             WHERE id = 1`,
+          ).run(lastEvictionAtMs, reportedAtMs);
+        }
+      }
+    })();
   }
 
   setSyncCursor(scopeKey: string, cursorJson: string, updatedAtMs = this.now()): void {

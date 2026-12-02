@@ -7,8 +7,15 @@ import {
   runIngestionConformanceSuite,
   type IngestionConformanceBackend,
 } from "@mnevie/ingestion-client/testing";
-import { INGESTION_SCOPES } from "@mnevie/ingestion-protocol";
-import { OAuthAuthError, OAuthPkceTokenProvider } from "../auth/index.js";
+import {
+  INGESTION_SCOPES,
+  type MessageCreatedEvent,
+} from "@mnevie/ingestion-protocol";
+import {
+  OAuthAuthError,
+  OAuthPkceTokenProvider,
+  PersonalTokenProvider,
+} from "../auth/index.js";
 import {
   buildSanitizedDiagnosticsSnapshot,
   hasSevenOrMoreDigits,
@@ -20,8 +27,10 @@ import {
 } from "../index.js";
 import {
   createInMemorySecretStore,
+  createNoopUpdaterAdapter,
   verifyUpdateCandidate,
 } from "../platform/index.js";
+import { ConnectorLifecycleRuntime } from "../runtime/index.js";
 import {
   EncryptedConnectorStore,
   EncryptedDatabaseError,
@@ -215,4 +224,230 @@ export async function runConnectorKitConformance(
   });
   assert.equal(placeholder.uploaded, false);
   assert.equal(placeholder.mediaRef, undefined);
+
+  // 6-10. Full M4.3 lifecycle conformance over real HTTP loopback (spool, policy/filter,
+  // heartbeats, command inbox purge/stop/config_changed, and 403/401/426 error reactions).
+  const lifecycleServer = new InMemoryIngestionMockServer();
+  const httpServer = await lifecycleServer.startHttpServer();
+  const lifecycleDir = fs.mkdtempSync(path.join(tmpdir(), "mnevie-ck-lifecycle-conf-"));
+  try {
+    let nowMs = 1_700_000_000_000;
+    const makeMessage = (
+      id: string,
+      chatId: string,
+      text: string,
+      occurredAtMs = nowMs,
+    ): MessageCreatedEvent => ({
+      sourceEventId: id,
+      kind: "message.created",
+      occurredAt: new Date(occurredAtMs).toISOString(),
+      mode: "live",
+      conversation: { externalId: chatId, type: "direct", title: "Test Chat" },
+      direction: "inbound",
+      sender: {
+        externalId: "sender_1",
+        displayName: "Pat",
+        identifiers: [{ type: "phone_e164", value: "+15550001001" }],
+      },
+      message: { transport: "imessage", contentType: "text", text },
+    });
+
+    const instId = "inst_lifecycle_conf_1";
+    const tok1 = "conformance_tok_1";
+    lifecycleServer.seedInstallation({
+      installationId: instId,
+      provider: "imessage",
+      captureEnabled: true,
+      generation: 1,
+      minClientVersion: clientVersion,
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: ["chat_excluded"],
+      attachmentsEnabledConversationIds: [],
+      status: "connected",
+    });
+    lifecycleServer.seedToken({
+      token: tok1,
+      installationId: instId,
+      generation: 1,
+      scopes: [...INGESTION_SCOPES],
+    });
+
+    const secStore1 = createInMemorySecretStore();
+    const store1 = await openEncryptedDatabase({
+      dbPath: path.join(lifecycleDir, "c1.db"),
+      secretStore: secStore1,
+      now: () => nowMs,
+    });
+    const tokenProvider1 = new PersonalTokenProvider({
+      token: tok1,
+      secretStore: secStore1,
+      requireMneviePrefix: false,
+    });
+    const runtime1 = new ConnectorLifecycleRuntime({
+      appId: "com.mnevie.conformance",
+      clientVersion,
+      baseUrl: httpServer.url,
+      store: store1,
+      tokenProvider: tokenProvider1,
+      updater: createNoopUpdaterAdapter(),
+      now: () => nowMs,
+      random: () => 0,
+      baseBackoffMs: 100,
+    });
+
+    // 6. ETag policy sync & excluded-chat local stripping (D13/T09).
+    const p1 = await runtime1.syncPolicyNow();
+    assert.equal(p1.notModified, false);
+    const p2 = await runtime1.syncPolicyNow();
+    assert.equal(p2.notModified, true);
+
+    const droppedExcluded = runtime1.enqueueEvent(
+      makeMessage("evt_excl_msg", "chat_excluded", "secret body"),
+    );
+    assert.deepEqual(droppedExcluded, { accepted: false, reason: "conversation_excluded" });
+
+    const allowedExcludedUpsert = runtime1.enqueueEvent({
+      sourceEventId: "evt_excl_conv",
+      kind: "conversation.upserted",
+      occurredAt: new Date(nowMs).toISOString(),
+      mode: "live",
+      conversation: { externalId: "chat_excluded", type: "group", title: "Private Group" },
+      excluded: false,
+      rosterComplete: true,
+      members: [
+        {
+          externalId: "m_1",
+          identifiers: [{ type: "phone_e164", value: "+15550001002" }],
+        },
+      ],
+    });
+    assert.equal(allowedExcludedUpsert.accepted, true);
+    if (allowedExcludedUpsert.accepted) {
+      const storedRow = store1.peekHeadSpoolEvents(10)[0]!;
+      const parsedPayload = JSON.parse(storedRow.payloadJson) as Record<string, unknown>;
+      assert.equal(parsedPayload.excluded, true);
+      assert.equal(parsedPayload.members, undefined);
+      assert.equal(parsedPayload.rosterComplete, undefined);
+    }
+
+    // 7. 7-day spool eviction + 429 Retry-After + FIFO drain + heartbeat telemetry.
+    store1.enqueueSpoolEvent({
+      sourceEventId: "evt_expired_7d",
+      kind: "message.created",
+      payloadJson: JSON.stringify(makeMessage("evt_expired_7d", "chat_ok", "old")),
+      enqueuedAtMs: nowMs - (7 * 86_400 * 1000 + 1_000),
+    });
+    runtime1.enqueueEvent(makeMessage("evt_ok_1", "chat_ok", "hello 1"));
+    lifecycleServer.setRateLimit(2);
+    const rateLimitedDrain = await runtime1.drainNow();
+    assert.equal(rateLimitedDrain.blockedBy, "rate_limited");
+    assert.equal(store1.getSpoolMetrics(nowMs).unrecoverableGap, true);
+
+    nowMs += 3_000;
+    lifecycleServer.setRateLimit(null);
+    const okDrain = await runtime1.drainNow();
+    assert.equal(okDrain.blockedBy, "empty");
+    assert.equal(okDrain.drained, 2);
+
+    const hb = await runtime1.sendHeartbeatNow();
+    assert.ok(hb);
+    assert.equal(store1.getSpoolMetrics(nowMs).unrecoverableGap, false);
+
+    // 8. 409 event_conflict quarantines offending item without halting FIFO queue.
+    const seedConflictRes = await lifecycleServer.handleRequest(
+      new Request(`${httpServer.url}/ingest/events`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${tok1}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          schemaVersion: "2.0",
+          events: [makeMessage("evt_conflict_1", "chat_ok", "version A")],
+        }),
+      }),
+    );
+    assert.equal(seedConflictRes.status, 202);
+    runtime1.enqueueEvent(makeMessage("evt_conflict_1", "chat_ok", "version B"));
+    runtime1.enqueueEvent(makeMessage("evt_after_conflict", "chat_ok", "valid after"));
+    const conflictDrain = await runtime1.drainNow();
+    assert.equal(conflictDrain.quarantined, 1);
+    assert.equal(conflictDrain.drained, 1);
+
+    // 9. Leased pull commands (stop, config_changed, purge) + complete local wipe.
+    lifecycleServer.enqueueCommand(instId, "stop");
+    const stopCmds = await runtime1.pollCommandsNow();
+    assert.equal(stopCmds[0]?.command, "stop");
+    assert.equal(runtime1.getStatus(), "paused");
+
+    lifecycleServer.enqueueCommand(instId, "purge");
+    const purgeCmds = await runtime1.pollCommandsNow();
+    assert.equal(purgeCmds[0]?.command, "purge");
+    assert.equal(purgeCmds[0]?.ackSent, true);
+    assert.equal(runtime1.isWiped(), true);
+    assert.equal(fs.existsSync(path.join(lifecycleDir, "c1.db")), false);
+    assert.equal(
+      lifecycleServer.getCommands(instId).find((c) => c.command === "purge")?.status,
+      "completed",
+    );
+
+    // 10. 426 connector_too_old pauses without wiping + 403 stale_generation triggers takeover wipe.
+    const inst2 = "inst_lifecycle_conf_2";
+    const tok2 = "conformance_tok_2";
+    lifecycleServer.seedInstallation({
+      installationId: inst2,
+      provider: "imessage",
+      captureEnabled: true,
+      generation: 1,
+      minClientVersion: "0.9.0",
+      revoked: false,
+      tenantDeleted: false,
+      filterMode: "opt_out",
+      excludedConversationIds: [],
+      attachmentsEnabledConversationIds: [],
+      status: "connected",
+    });
+    lifecycleServer.seedToken({
+      token: tok2,
+      installationId: inst2,
+      generation: 1,
+      scopes: [...INGESTION_SCOPES],
+    });
+    const secStore2 = createInMemorySecretStore();
+    const store2 = await openEncryptedDatabase({
+      dbPath: path.join(lifecycleDir, "c2.db"),
+      secretStore: secStore2,
+      now: () => nowMs,
+    });
+    const runtime2 = new ConnectorLifecycleRuntime({
+      appId: "com.mnevie.conformance",
+      clientVersion: "0.1.0",
+      baseUrl: httpServer.url,
+      store: store2,
+      tokenProvider: new PersonalTokenProvider({
+        token: tok2,
+        secretStore: secStore2,
+        requireMneviePrefix: false,
+      }),
+      updater: createNoopUpdaterAdapter(),
+      now: () => nowMs,
+    });
+    runtime2.enqueueEvent(makeMessage("evt_keep_on_426", "chat_ok", "keep"));
+    await runtime2.syncPolicyNow();
+    assert.equal(runtime2.updateGate.isIngestionPaused(), true);
+    assert.equal(runtime2.isWiped(), false);
+    assert.equal(store2.getSpoolStats().count, 1);
+
+    lifecycleServer.setMinClientVersion(inst2, "0.1.0");
+    lifecycleServer.advanceGeneration(inst2);
+    await runtime2.sendHeartbeatNow();
+    assert.equal(runtime2.isWiped(), true);
+    assert.equal(runtime2.getStatus(), "takeover_displaced");
+    assert.equal(fs.existsSync(path.join(lifecycleDir, "c2.db")), false);
+  } finally {
+    await httpServer.close();
+    fs.rmSync(lifecycleDir, { recursive: true, force: true });
+  }
 }

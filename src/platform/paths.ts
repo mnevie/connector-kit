@@ -5,6 +5,18 @@ import type { AppPaths } from "./types.js";
 
 export interface ElectronAppPathProvider {
   getPath(name: "userData" | "logs"): string;
+  setPath?(name: "userData" | "logs", value: string): void;
+}
+
+export function configureElectronUserDataPath(
+  userDataDir: string,
+  appLike?: ElectronAppPathProvider,
+): string {
+  const resolved = path.resolve(userDataDir);
+  fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+  const app = appLike ?? requireElectronModule().app;
+  app.setPath?.("userData", resolved);
+  return resolved;
 }
 
 export function createDirectoryAppPaths(baseDir: string, logsDirOverride?: string): AppPaths {
