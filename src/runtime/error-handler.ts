@@ -25,6 +25,17 @@ export interface ErrorReactionHandlerOptions {
   now?: () => number;
 }
 
+export function isTransientOAuthError(err: unknown): boolean {
+  if (!(err instanceof OAuthAuthError)) {
+    return true;
+  }
+  return (
+    err.reason === "oauth_exchange_failed" &&
+    err.httpStatus !== undefined &&
+    (err.httpStatus === 429 || err.httpStatus >= 500)
+  );
+}
+
 export class ErrorReactionHandler {
   private readonly options: ErrorReactionHandlerOptions;
   private readonly now: () => number;
@@ -120,6 +131,9 @@ export class ErrorReactionHandler {
           takeover: err.takeover,
         };
       }
+      if (isTransientOAuthError(err)) {
+        return { handled: false };
+      }
       if (
         err.reason === "requires_reconnect" ||
         err.reason === "missing_credentials" ||
@@ -178,6 +192,9 @@ export class ErrorReactionHandler {
           reason: refreshErr.reason,
           takeover: refreshErr.takeover,
         };
+      }
+      if (isTransientOAuthError(refreshErr)) {
+        return { handled: false };
       }
       const errorCode = sanitizeErrorCode(refreshErr);
       if (!this.options.isStopped?.()) {

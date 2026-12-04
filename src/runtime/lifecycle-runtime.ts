@@ -156,6 +156,7 @@ export class ConnectorLifecycleRuntime {
   private lastError: unknown = null;
   private stopped = false;
   private authPaused = false;
+  private authPauseReason: string | null = null;
   private capturePaused = false;
   private capturePauseReason: "stop" | "capture_disabled" | null = null;
   private wiping = false;
@@ -206,6 +207,7 @@ export class ConnectorLifecycleRuntime {
           return;
         }
         this.authPaused = true;
+        this.authPauseReason = reason;
         if (!this.wiped && !this.store.isClosed()) {
           try {
             const meta = this.store.getInstallationMetadata();
@@ -332,6 +334,15 @@ export class ConnectorLifecycleRuntime {
       getStatus: () => this.status,
       getLastError: () => this.lastError,
       isStopped: () => this.isHalted(),
+      onAck: async () => {
+        if (
+          this.authPaused &&
+          !this.isHalted() &&
+          this.authPauseReason !== "scope_missing"
+        ) {
+          await this.resumeAfterReconnect();
+        }
+      },
       onError: (err) => {
         if (this.isHalted() && (isAbortError(err) || isDatabaseClosedError(err))) {
           return;
@@ -495,6 +506,7 @@ export class ConnectorLifecycleRuntime {
     }
     this.stopped = false;
     this.authPaused = false;
+    this.authPauseReason = null;
     this.abortController = new AbortController();
 
     await this.updateStatusState("connected", null);
@@ -528,7 +540,19 @@ export class ConnectorLifecycleRuntime {
       throw new Error("Cannot resume a wiped installation.");
     }
     this.authPaused = false;
-    await this.updateStatusState("connected", null);
+    this.authPauseReason = null;
+    const restoredStatus: ConnectorShellStatus = this.updateGate.isIngestionPaused()
+      ? "update_required"
+      : this.capturePaused
+        ? "paused"
+        : "connected";
+    const restoredError =
+      restoredStatus === "update_required"
+        ? "connector_too_old"
+        : restoredStatus === "paused"
+          ? this.capturePauseReason
+          : null;
+    await this.updateStatusState(restoredStatus, restoredError);
     if (this.isHalted() || this.store.isClosed()) {
       return;
     }
@@ -543,7 +567,7 @@ export class ConnectorLifecycleRuntime {
     } catch {
       // Ignore metadata error if uninitialized.
     }
-    if (!this.isHalted()) {
+    if (!this.isHalted() && !this.updateGate.isIngestionPaused()) {
       await this.drainNow();
     }
   }

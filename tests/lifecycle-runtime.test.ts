@@ -1287,4 +1287,164 @@ describe("ConnectorLifecycleRuntime (heartbeats, command inbox, error reactions 
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("keeps auth active on transient refresh errors and auto-recovers authPaused on heartbeat ack", async () => {
+    const tempDir = fs.mkdtempSync(path.join(tmpdir(), "ck-transient-recovery-"));
+    let runtime: ConnectorLifecycleRuntime | undefined;
+    let store: Awaited<ReturnType<typeof openEncryptedDatabase>> | undefined;
+    try {
+      let nowMs = 1_780_000_000_000;
+      const dbPath = path.join(tempDir, "runtime.db");
+      const sec = createInMemorySecretStore({
+        oauth_credentials_v1: JSON.stringify({
+          accessToken: "expired_tok",
+          refreshToken: "rt_1",
+          expiresAtMs: nowMs - 10_000,
+          scope: [...INGESTION_SCOPES, "offline_access"].join(" "),
+          tokenType: "Bearer",
+          clientId: "mnevie-whatsapp-connector",
+          resourceUrl: "https://ingest.mnevie.test/v1",
+          deviceKey: "dev_rec_1",
+        }),
+      });
+      const server = new InMemoryIngestionMockServer({ now: () => new Date(nowMs) });
+      const instId = "inst_rec_1";
+      server.seedInstallation({
+        installationId: instId,
+        provider: "whatsapp",
+        generation: 1,
+        minClientVersion: "0.1.0",
+        captureEnabled: true,
+        revoked: false,
+        tenantDeleted: false,
+        filterMode: "opt_out",
+        excludedConversationIds: [],
+        attachmentsEnabledConversationIds: [],
+        status: "connected",
+      });
+      server.seedToken({
+        token: "fresh_tok",
+        installationId: instId,
+        generation: 1,
+        scopes: [...INGESTION_SCOPES],
+      });
+
+      store = await openEncryptedDatabase({ dbPath, secretStore: sec, now: () => nowMs });
+      store.upsertInstallationMetadata({
+        installationId: instId,
+        clientId: "mnevie-whatsapp-connector",
+        deviceKey: "dev_rec_1",
+        authState: "authenticated",
+        generation: 1,
+      });
+
+      let refreshMode: "network_err" | "http_503" | "ok" = "network_err";
+      const oauth = new OAuthPkceTokenProvider({
+        clientId: "mnevie-whatsapp-connector",
+        clientVersion: "0.1.0",
+        deviceKey: "dev_rec_1",
+        secretStore: sec,
+        now: () => nowMs,
+        fetchImpl: async () => {
+          if (refreshMode === "network_err") {
+            throw new TypeError("fetch failed");
+          }
+          if (refreshMode === "http_503") {
+            return new Response(JSON.stringify({ error: "temporarily_unavailable" }), {
+              status: 503,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              access_token: "fresh_tok",
+              refresh_token: "rt_2",
+              expires_in: 3600,
+              token_type: "Bearer",
+              scope: [...INGESTION_SCOPES, "offline_access"].join(" "),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        },
+      });
+
+      runtime = new ConnectorLifecycleRuntime({
+        appId: "com.mnevie.rec",
+        clientVersion: "0.1.0",
+        baseUrl: "https://ingest.mnevie.test/v1",
+        store,
+        tokenProvider: oauth,
+        updater: createNoopUpdaterAdapter(),
+        baseBackoffMs: 1_000,
+        maxBackoffMs: 5_000,
+        jitterRatio: 0,
+        now: () => nowMs,
+        fetchImpl: server.createFetchHandler(),
+      });
+
+      runtime.enqueueEvent(makeMessage("evt_transient_1", "hello Dai", nowMs));
+
+      // 1. Transient TypeError during token refresh does NOT trigger authPaused/requires_reconnect.
+      const res1 = await runtime.drainNow();
+      expect(res1.drained).toBe(0);
+      expect(runtime.isAuthPaused()).toBe(false);
+      expect(runtime.getStatus()).not.toBe("requires_reconnect");
+
+      // 2. Transient 503 during token refresh does NOT trigger authPaused/requires_reconnect.
+      refreshMode = "http_503";
+      nowMs += 60_000;
+      const res2 = await runtime.drainNow();
+      expect(res2.drained).toBe(0);
+      expect(runtime.isAuthPaused()).toBe(false);
+      expect(runtime.getStatus()).not.toBe("requires_reconnect");
+
+      // 3. Once network recovers, drain succeeds.
+      refreshMode = "ok";
+      nowMs += 60_000;
+      const res3 = await runtime.drainNow();
+      expect(res3.drained).toBe(1);
+      expect(store.getSpoolStats().count).toBe(0);
+
+      // 4. If authPaused WAS entered for a non-scope_missing reason, a 200 OK heartbeat ack auto-recovers and drains.
+      runtime.enqueueEvent(makeMessage("evt_transient_2", "follow up", nowMs));
+      await runtime.errorHandler.handleError(
+        new OAuthAuthError({
+          reason: "requires_reconnect",
+          wipeRequired: false,
+          message: "Simulated transient auth pause",
+        }),
+      );
+      expect(runtime.isAuthPaused()).toBe(true);
+      expect(runtime.getStatus()).toBe("requires_reconnect");
+
+      await runtime.heartbeatLoop.sendHeartbeatNow();
+      expect(runtime.isAuthPaused()).toBe(false);
+      expect(runtime.getStatus()).toBe("connected");
+      expect(store.getSpoolStats().count).toBe(0);
+      expect(store.getInstallationMetadata()?.authState).toBe("authenticated");
+
+      // 5. scope_missing auth pause is NOT auto-cleared by heartbeat ack.
+      await runtime.errorHandler.handleError(
+        new OAuthAuthError({
+          reason: "requires_reconnect",
+          wipeRequired: false,
+          message: "Missing scope",
+        }),
+      );
+      // Trigger scope_missing via IngestionApiClientError-like path:
+      await (runtime as unknown as {
+        errorHandler: { options: { onRequiresReconnect?: (p: { errorCode: string; reason: string }) => Promise<void> } };
+      }).errorHandler.options.onRequiresReconnect?.({
+        errorCode: "scope_missing",
+        reason: "scope_missing",
+      });
+      await runtime.heartbeatLoop.sendHeartbeatNow();
+      expect(runtime.isAuthPaused()).toBe(true);
+      expect(runtime.getStatus()).toBe("requires_reconnect");
+    } finally {
+      runtime?.stop();
+      store?.close();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });
