@@ -376,36 +376,48 @@ export class OAuthPkceTokenProvider implements TokenProvider {
         return updated.accessToken;
       } catch (err) {
         const invalidated = isInvalidated();
-        const authError =
-          err instanceof OAuthAuthError
-            ? err
-            : new OAuthAuthError({
-                reason: "requires_reconnect",
-                message: err instanceof Error ? err.message : String(err),
-                wipeRequired: false,
-                cause: err,
-              });
-
         if (invalidated) {
-          throw authError;
+          throw new OAuthAuthError({
+            reason: "requires_reconnect",
+            message:
+              err instanceof Error
+                ? err.message
+                : String(err),
+            wipeRequired: false,
+            cause: err,
+          });
         }
 
-        if (authError.wipeRequired) {
-          this.status = authError.takeover ? "takeover_displaced" : "revoked";
+        // Transient transport/network errors (e.g. TypeError: fetch failed, AbortError)
+        // and temporary 429/5xx token-endpoint responses must NOT transition to
+        // requires_reconnect so the connector recovers automatically once connectivity returns.
+        if (!(err instanceof OAuthAuthError)) {
+          throw err;
+        }
+        if (
+          err.reason === "oauth_exchange_failed" &&
+          err.httpStatus !== undefined &&
+          (err.httpStatus === 429 || err.httpStatus >= 500)
+        ) {
+          throw err;
+        }
+
+        if (err.wipeRequired) {
+          this.status = err.takeover ? "takeover_displaced" : "revoked";
           await this.config.onAuthEvent?.({
             type: "wipe_required",
-            reason: authError.reason,
-            takeover: authError.takeover,
+            reason: err.reason,
+            takeover: err.takeover,
           });
-          await this.config.onWipeRequired?.(authError);
+          await this.config.onWipeRequired?.(err);
         } else {
           this.status = "requires_reconnect";
           await this.config.onAuthEvent?.({
             type: "requires_reconnect",
-            reason: authError.reason,
+            reason: err.reason,
           });
         }
-        throw authError;
+        throw err;
       }
     })();
 

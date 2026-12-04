@@ -505,4 +505,83 @@ describe("Better Auth OAuth 2.1 PKCE + Personal Token providers", () => {
     expect(await pBacking.hasSecret("personal_token_v1")).toBe(false);
     expect(await pProvider.getStatus()).toBe("signed_out");
   });
+
+  it("does not transition to requires_reconnect on transient network errors or 429/5xx token endpoint errors", async () => {
+    const store = createInMemorySecretStore({
+      oauth_credentials_v1: JSON.stringify({
+        accessToken: "expired_tok",
+        refreshToken: "rt_valid",
+        expiresAtMs: 1_000,
+        scope: "ingest:events offline_access",
+        tokenType: "Bearer",
+        clientId: "mnevie-custom-client",
+        resourceUrl: "https://ingest.mnevie.com/v1",
+        deviceKey: "dev_transient",
+      }),
+    });
+
+    const events: AuthLifecycleEvent[] = [];
+    let attempt = 0;
+    const provider = new OAuthPkceTokenProvider({
+      clientId: "mnevie-custom-client",
+      clientVersion: "0.1.0",
+      deviceKey: "dev_transient",
+      secretStore: store,
+      now: () => 2_000,
+      onAuthEvent: (ev) => {
+        events.push(ev);
+      },
+      fetchImpl: async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          throw new TypeError("fetch failed");
+        }
+        if (attempt === 2) {
+          return new Response(
+            JSON.stringify({ error: "temporarily_unavailable" }),
+            { status: 503, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (attempt === 3) {
+          return new Response(
+            JSON.stringify({ error: "rate_limited" }),
+            { status: 429, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            access_token: "recovered_tok",
+            refresh_token: "rt_recovered",
+            expires_in: 3600,
+            token_type: "Bearer",
+            scope: "ingest:events offline_access",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+    });
+
+    await expect(provider.forceRefresh()).rejects.toThrow(TypeError);
+    expect(await provider.getStatus()).toBe("authenticated");
+    expect(events).toEqual([]);
+
+    await expect(provider.forceRefresh()).rejects.toMatchObject({
+      reason: "oauth_exchange_failed",
+      httpStatus: 503,
+    });
+    expect(await provider.getStatus()).toBe("authenticated");
+    expect(events).toEqual([]);
+
+    await expect(provider.forceRefresh()).rejects.toMatchObject({
+      reason: "oauth_exchange_failed",
+      httpStatus: 429,
+    });
+    expect(await provider.getStatus()).toBe("authenticated");
+    expect(events).toEqual([]);
+
+    const tok = await provider.forceRefresh();
+    expect(tok).toBe("recovered_tok");
+    expect(await provider.getStatus()).toBe("authenticated");
+    expect(events).toEqual([{ type: "refreshed" }]);
+  });
 });
