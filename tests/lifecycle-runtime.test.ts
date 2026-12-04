@@ -1290,6 +1290,8 @@ describe("ConnectorLifecycleRuntime (heartbeats, command inbox, error reactions 
 
   it("keeps auth active on transient refresh errors and auto-recovers authPaused on heartbeat ack", async () => {
     const tempDir = fs.mkdtempSync(path.join(tmpdir(), "ck-transient-recovery-"));
+    let runtime: ConnectorLifecycleRuntime | undefined;
+    let store: Awaited<ReturnType<typeof openEncryptedDatabase>> | undefined;
     try {
       let nowMs = 1_780_000_000_000;
       const dbPath = path.join(tempDir, "runtime.db");
@@ -1327,7 +1329,7 @@ describe("ConnectorLifecycleRuntime (heartbeats, command inbox, error reactions 
         scopes: [...INGESTION_SCOPES],
       });
 
-      const store = await openEncryptedDatabase({ dbPath, secretStore: sec, now: () => nowMs });
+      store = await openEncryptedDatabase({ dbPath, secretStore: sec, now: () => nowMs });
       store.upsertInstallationMetadata({
         installationId: instId,
         clientId: "mnevie-whatsapp-connector",
@@ -1366,7 +1368,7 @@ describe("ConnectorLifecycleRuntime (heartbeats, command inbox, error reactions 
         },
       });
 
-      const runtime = new ConnectorLifecycleRuntime({
+      runtime = new ConnectorLifecycleRuntime({
         appId: "com.mnevie.rec",
         clientVersion: "0.1.0",
         baseUrl: "https://ingest.mnevie.test/v1",
@@ -1440,6 +1442,8 @@ describe("ConnectorLifecycleRuntime (heartbeats, command inbox, error reactions 
       expect(runtime.isAuthPaused()).toBe(true);
       expect(runtime.getStatus()).toBe("requires_reconnect");
     } finally {
+      runtime?.stop();
+      store?.close();
       fs.rmSync(tempDir, { recursive: true, force: true });
     }
   });
