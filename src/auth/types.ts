@@ -18,7 +18,42 @@ export type OAuthAuthErrorReason =
   | "oauth_denied"
   | "oauth_exchange_failed"
   | "missing_credentials"
-  | "invalid_personal_token";
+  | "invalid_personal_token"
+  | "access_denied"
+  | "expired_token"
+  | "invalid_grant"
+  | "invalid_client"
+  | "purpose_mismatch"
+  | "unsupported_grant_type"
+  | "device_auth_aborted"
+  | "device_auth_invalid_response"
+  | "handoff_failed";
+
+export const DEVICE_AUTH_PURPOSES = [
+  "ui_login",
+  "ui_step_up",
+  "profile_enroll",
+  "connector_enrollment",
+] as const;
+
+export type DeviceAuthPurpose = (typeof DEVICE_AUTH_PURPOSES)[number];
+
+export type DeviceOAuthErrorCode =
+  | "access_denied"
+  | "expired_token"
+  | "invalid_grant"
+  | "invalid_client"
+  | "purpose_mismatch"
+  | "tenant_deleted"
+  | "installation_revoked"
+  | "unsupported_grant_type"
+  | "invalid_request"
+  | "invalid_response"
+  | "authority_generation_mismatch"
+  | "staged_consent_expired"
+  | "staged_consent_not_found"
+  | "handoff_failed"
+  | "aborted";
 
 export interface AuthLifecycleEvent {
   type: "authenticated" | "refreshed" | "requires_reconnect" | "wipe_required" | "signed_out";
