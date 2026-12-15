@@ -1,4 +1,8 @@
-import type { OAuthAuthErrorReason } from "./types.js";
+import type {
+  DeviceAuthPurpose,
+  DeviceOAuthErrorCode,
+  OAuthAuthErrorReason,
+} from "./types.js";
 
 export interface OAuthAuthErrorOptions {
   reason: OAuthAuthErrorReason;
@@ -28,5 +32,22 @@ export class OAuthAuthError extends Error {
     this.httpStatus = options.httpStatus;
     this.oauthError = options.oauthError;
     this.oauthErrorDescription = options.oauthErrorDescription;
+  }
+}
+
+export interface DeviceOAuthErrorOptions extends OAuthAuthErrorOptions {
+  code: DeviceOAuthErrorCode;
+  purpose?: DeviceAuthPurpose;
+}
+
+export class DeviceOAuthError extends OAuthAuthError {
+  readonly code: DeviceOAuthErrorCode;
+  readonly purpose?: DeviceAuthPurpose;
+
+  constructor(options: DeviceOAuthErrorOptions) {
+    super(options);
+    this.name = "DeviceOAuthError";
+    this.code = options.code;
+    this.purpose = options.purpose;
   }
 }

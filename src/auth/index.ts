@@ -1,4 +1,29 @@
-export { OAuthAuthError, type OAuthAuthErrorOptions } from "./errors.js";
+export {
+  DeviceOAuthError,
+  OAuthAuthError,
+  type DeviceOAuthErrorOptions,
+  type OAuthAuthErrorOptions,
+} from "./errors.js";
+export {
+  DEVICE_AUTH_PURPOSES,
+  DEVICE_CODE_GRANT_TYPE,
+  activateStagedEnrollment,
+  cancelStagedEnrollment,
+  pollDeviceAuthorization,
+  redactDeviceAuthSensitiveData,
+  startDeviceAuthorization,
+  type ActivateStagedEnrollmentOptions,
+  type ActivateStagedEnrollmentResult,
+  type CancelStagedEnrollmentOptions,
+  type DeviceAuthPurpose,
+  type DeviceAuthorizationPollEvent,
+  type DeviceAuthorizationPollResult,
+  type DeviceAuthorizationRequestOptions,
+  type DeviceAuthorizationResponse,
+  type DeviceOAuthErrorCode,
+  type PollDeviceAuthorizationOptions,
+  type StagedIncumbentInfo,
+} from "./device-oauth.js";
 export {
   CONNECTOR_OAUTH_SCOPES,
   DEFAULT_AUTH_BASE_URL,
